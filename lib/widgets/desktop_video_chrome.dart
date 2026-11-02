@@ -190,6 +190,9 @@ class _DesktopVideoChromeState extends State<DesktopVideoChrome> {
       unawaited(_applyVolume(_volume) ?? Future<void>.value());
     } else if (key == LogicalKeyboardKey.keyF) {
       unawaited(_full());
+    } else if (key == LogicalKeyboardKey.keyP &&
+        HardwareKeyboard.instance.isShiftPressed) {
+      c.onFloatOut?.call();
     } else if (key == LogicalKeyboardKey.escape &&
         DesktopPlatform.fullscreen.value) {
       unawaited(_full());
@@ -743,6 +746,16 @@ class _DesktopVideoChromeState extends State<DesktopVideoChrome> {
                                       onPressed: _showCatalog,
                                       icon: const Icon(Icons.playlist_play),
                                     ),
+                                    if (c.onFloatOut != null)
+                                      IconButton(
+                                        tooltip: '小窗播放（Shift+P）',
+                                        onPressed: c.enabled
+                                            ? c.onFloatOut
+                                            : null,
+                                        icon: const Icon(
+                                          Icons.picture_in_picture_alt,
+                                        ),
+                                      ),
                                     IconButton(
                                       tooltip: '全屏（F / Esc）',
                                       onPressed: _full,
