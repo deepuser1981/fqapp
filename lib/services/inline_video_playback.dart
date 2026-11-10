@@ -784,6 +784,10 @@ class InlineVideoPlayback {
         // 离线索引读不出来就当没有缓存。
       }
     }
+    // 见 player_page_preload.dart `_episodeSource` 的同一条注释：后端就在
+    // 本机，用 connectivity_plus 的形态结论把播放提前判死会误杀 ——
+    // Windows 上它稳定回报 none，之后每次取流都变成「此集尚未缓存」。
+    // 这里照常发起请求，让真实原因（连不上 / 超时 / 上游报错）浮上来。
     return _sources.request(episode).future;
   }
 
