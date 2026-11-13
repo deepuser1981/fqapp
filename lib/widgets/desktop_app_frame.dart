@@ -40,18 +40,22 @@ class DesktopAppFrame extends StatelessWidget {
   Widget build(BuildContext context) => Overlay.wrap(
     child: ValueListenableBuilder<bool>(
       valueListenable: DesktopPlatform.fullscreen,
-      builder: (context, full, _) {
-        if (full) return child;
-        final palette = HomePalette.of(context);
-        return DesktopShellScope(
-          hasFrame: true,
-          child: Material(
-            color: palette.canvas,
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final canExpand = constraints.maxWidth >= 1100;
-                return ValueListenableBuilder<bool>(
-                  valueListenable: DesktopShellState.sidebarExpanded,
+      // 小窗形态（Windows 自研）：缩窗后隐藏侧边导航与顶部工具条，只留播放
+      // 画面。窗口本身还是同一个 Flutter 引擎，所以这里只是把外壳收掉。
+      builder: (context, full, _) => ValueListenableBuilder<bool>(
+        valueListenable: DesktopPlatform.miniMode,
+        builder: (context, mini, _) {
+          if (full || mini) return child;
+          final palette = HomePalette.of(context);
+          return DesktopShellScope(
+            hasFrame: true,
+            child: Material(
+              color: palette.canvas,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final canExpand = constraints.maxWidth >= 1100;
+                  return ValueListenableBuilder<bool>(
+                    valueListenable: DesktopShellState.sidebarExpanded,
                   builder: (context, userExpanded, _) {
                     final expanded = canExpand && userExpanded;
                     return Column(
