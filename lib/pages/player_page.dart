@@ -1570,11 +1570,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _sources.invalidate(widget.eps[_index].itemId);
     // 播放失败后要能把整条链路（含下一集预热）重新来过：一次失败曾经会把
     // 预热播放器留在 `_warm` 里挡着，导致「换哪一集都失败，只能重启」。
+    // `OfflineEpisodeUnavailable` 已随「不再预判离线」一起删掉了，这里不再
+    // 特判它——上线后所有失败都走同一个静默重试阶梯。
     _dropWarm();
-    if (error is! OfflineEpisodeUnavailable &&
-        _retrySilently(
-          backoff: error is ApiException && (error.statusCode ?? 0) >= 500,
-        )) {
+    if (_retrySilently(
+      backoff: error is ApiException && (error.statusCode ?? 0) >= 500,
+    )) {
       return;
     }
     _prefetchTimer?.cancel();
