@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.206+211
+version: 1.0.208+213
 
 environment:
   sdk: ^3.12.2
@@ -59,10 +59,12 @@ dependencies:
   flutter_svg: ^2.3.0
   media_kit: 1.2.6
   media_kit_video: 2.0.1
-  # Windows 专用 libmpv；不要把 umbrella 的 media_kit_libs_video 加回来，否则
-  # Android/iOS/macOS/Linux 的播放库会一起进包（APK 多出 ~11 MB）。
+  # 按平台显式声明 libmpv；umbrella 包会额外带入 Android 播放库（APK 多出 ~11 MB）。
   media_kit_libs_windows_video: 1.0.11
   media_kit_libs_linux: 1.2.1
+  media_kit_libs_ios_video: 1.1.4
+  media_kit_libs_macos_video: 1.1.4
+  wakelock_plus: ^1.5.2
   file_selector: ^1.1.0
   flutter_tts: ^4.2.5
   webview_windows:

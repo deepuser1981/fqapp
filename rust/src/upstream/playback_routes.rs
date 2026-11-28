@@ -29,6 +29,10 @@ pub(crate) const EMPTY_ROTATE_ROUNDS: u32 = 2;
 
 /// The v5 signed player door (single host, the one the app ships).
 pub(crate) const V5_PLAYER_HOST: &str = "https://api5-normal-sinfonlinea.fqnovel.com";
+pub(crate) const VIDEO_MODEL_HOSTS: [&str; 2] = [
+    "https://api5-normal-sinfonlinea.fqnovel.com",
+    "https://api5-normal-sinfonlinec.fqnovel.com",
+];
 /// The signed `GET video_tab` fallback door.
 ///
 /// The `hl`/`lf` hosts were dropped: on-device sampling showed every host
@@ -38,8 +42,14 @@ pub(crate) const VIDEO_TAB_HOSTS: [&str; 1] = ["https://api5-normal-sinfonlineb.
 /// Which upstream door a route addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Door {
+    /// The enhanced anonymous V5 door registered with the mini-reel device
+    /// profile and signed with the full Medusa/Gorgon envelope.
+    AnonymousV5,
     /// `POST /novel/player/multi_video_model/player/v1` with the v5 signature.
     V5Player,
+    /// `POST /novel/player/video_model/v1/`, the official single-episode door,
+    /// also signed with the v5 player envelope.
+    VideoModel,
     /// `GET /reading/bookapi/video_tab/multi_video_model/v1/` signed with the
     /// regular request signer; the official app keeps this path.
     VideoTab,
@@ -64,7 +74,11 @@ pub(crate) struct Route {
 impl Route {
     pub fn host(self) -> &'static str {
         match self.door {
-            Door::V5Player | Door::DynamicScene | Door::Account => V5_PLAYER_HOST,
+            Door::AnonymousV5 | Door::V5Player | Door::DynamicScene | Door::Account => V5_PLAYER_HOST,
+            Door::VideoModel => VIDEO_MODEL_HOSTS
+                .get(self.host_index as usize)
+                .copied()
+                .unwrap_or(VIDEO_MODEL_HOSTS[0]),
             Door::VideoTab => VIDEO_TAB_HOSTS
                 .get(self.host_index as usize)
                 .copied()
@@ -75,7 +89,10 @@ impl Route {
     /// Short label for diagnostics; hosts themselves are not logged.
     pub fn tag(self) -> &'static str {
         match self.door {
+            Door::AnonymousV5 => "anon",
             Door::V5Player => "v5",
+            Door::VideoModel if self.host_index == 1 => "model-c",
+            Door::VideoModel => "model-a",
             Door::VideoTab => "tab-b",
             Door::DynamicScene => "dynamic",
             Door::Account => "account",
@@ -92,40 +109,59 @@ impl Route {
 /// 追加 account 门。
 pub(crate) fn routes() -> Vec<Route> {
     use crate::upstream::playback_config;
-    let config = playback_config::current();
-    let mut all = Vec::new();
-    for name in config.effective_routes() {
-        match name {
-            playback_config::ROUTE_DYNAMIC => all.push(Route {
-                door: Door::DynamicScene,
-                host_index: 0,
-            }),
-            playback_config::ROUTE_LEGACY => all.push(Route {
-                door: Door::V5Player,
-                host_index: 0,
-            }),
-            playback_config::ROUTE_VIDEOTAB => all.extend((0..VIDEO_TAB_HOSTS.len()).map(|index| {
-                Route {
-                    door: Door::VideoTab,
-                    host_index: index as u8,
-                }
-            })),
-            _ => {}
-        }
-    }
-    if all.is_empty() {
-        all.push(Route {
-            door: Door::DynamicScene,
+    // 基数：上游 1.0.207 的门阶梯（anon v5 → player → video_model×2 → videotab）
+    // 加绿果 dynamic 门。远端 playback-config 显式给出 routes 时只调整顺序/取舍，
+    // 没被列出的门仍然接在后面，保证任何情况下都不比上游少一条线路。
+    let mut base = vec![
+        Route {
+            door: Door::AnonymousV5,
             host_index: 0,
-        });
-        all.push(Route {
+        },
+        Route {
             door: Door::V5Player,
             host_index: 0,
-        });
-        all.extend((0..VIDEO_TAB_HOSTS.len()).map(|index| Route {
-            door: Door::VideoTab,
-            host_index: index as u8,
-        }));
+        },
+    ];
+    base.push(Route {
+        door: Door::DynamicScene,
+        host_index: 0,
+    });
+    base.extend((0..VIDEO_MODEL_HOSTS.len()).map(|index| Route {
+        door: Door::VideoModel,
+        host_index: index as u8,
+    }));
+    base.extend((0..VIDEO_TAB_HOSTS.len()).map(|index| Route {
+        door: Door::VideoTab,
+        host_index: index as u8,
+    }));
+
+    let config = playback_config::current();
+    let mut all: Vec<Route> = Vec::new();
+    if config.revision > 0 && !config.routes.is_empty() {
+        for name in &config.routes {
+            match name.as_str() {
+                playback_config::ROUTE_DYNAMIC => all.push(Route {
+                    door: Door::DynamicScene,
+                    host_index: 0,
+                }),
+                playback_config::ROUTE_LEGACY => all.push(Route {
+                    door: Door::V5Player,
+                    host_index: 0,
+                }),
+                playback_config::ROUTE_VIDEOTAB => {
+                    all.extend((0..VIDEO_TAB_HOSTS.len()).map(|index| Route {
+                        door: Door::VideoTab,
+                        host_index: index as u8,
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    for route in base {
+        if !all.contains(&route) {
+            all.push(route);
+        }
     }
     // 账号态门只在线路末尾追加：登录后多一次机会，失败就落回上面的匿名门。
     if crate::upstream::account_session::current().is_some() {
@@ -175,13 +211,9 @@ impl PlaybackRouteState {
             return available.into_iter().take(1).collect();
         }
         if available.is_empty() {
-            // Everything is cooling down: probe the earliest recovery only.
-            return all
-                .iter()
-                .copied()
-                .min_by_key(|route| self.health_for(*route).blocked_until_ms)
-                .map(|route| vec![route])
-                .unwrap_or_default();
+            let mut cooling = all;
+            cooling.sort_by_key(|route| self.health_for(*route).blocked_until_ms);
+            return cooling;
         }
         available
     }
@@ -348,9 +380,27 @@ mod tests {
             state.failed(route, 0, true);
         }
         assert!(state.plan(1, true).is_empty());
-        // Foreground still gets one earliest-recovery probe.
-        assert_eq!(state.plan(1, false).len(), 1);
+        let cooling = state.plan(1, false);
+        assert_eq!(cooling.len(), routes().len());
+        assert_eq!(cooling, routes());
         assert!(state.exhausted(1));
+    }
+
+    #[test]
+    fn a_foreground_plan_orders_cooling_doors_by_recovery_time() {
+        let mut state = PlaybackRouteState::default();
+        let all = routes();
+        for (index, route) in all.iter().enumerate() {
+            let failed_at = if index == all.len() - 1 {
+                0
+            } else {
+                5_000 + index as u64 * 1_000
+            };
+            state.failed(*route, failed_at, true);
+        }
+        let mut expected = vec![*all.last().unwrap()];
+        expected.extend_from_slice(&all[..all.len() - 1]);
+        assert_eq!(state.plan(8_000, false), expected);
     }
 
     #[test]
@@ -423,10 +473,14 @@ mod tests {
 
     #[test]
     fn route_tags_stay_short_and_address_free() {
-        // 顺序来自远端 playback-config.routes；内置默认是
-        // dynamic → videotab → legacy，与绿果 v2.1.0 的默认顺序一致。
+        // 基数顺序 = 上游 1.0.207 门阶梯 + 绿果 dynamic 门：
+        // anon v5 → player → dynamic → video_model(a,c) → videotab。
         let tags: Vec<&str> = routes().iter().map(|route| route.tag()).collect();
-        assert_eq!(tags, vec!["dynamic", "tab-b", "v5"]);
+        assert_eq!(
+            tags,
+            vec!["anon", "v5", "dynamic", "model-a", "model-c", "tab-b"]
+        );
+        assert_ne!(routes()[3].host(), routes()[4].host());
         assert!(tags.iter().all(|tag| !tag.contains("fqnovel")));
         assert!(routes()
             .iter()

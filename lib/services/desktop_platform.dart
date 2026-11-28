@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:ffi' hide Size;
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:ffi/ffi.dart';
@@ -16,6 +17,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:smtc_windows/smtc_windows.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../widgets/desktop_login.dart';
@@ -27,10 +29,36 @@ import 'linux_platform.dart';
 bool get isMediaDesktop =>
     !kIsWeb &&
     (defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.linux);
+        defaultTargetPlatform == TargetPlatform.linux ||
+        isMacOSDesktop);
+
+bool get isMacOSDesktop =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
 
 bool get isWindowsDesktop =>
     !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+
+/// iOS 与桌面共用进程内的 media_kit 播放器、Dart 侧文件通路与
+/// [DesktopPlatform] 的通道契约。
+///
+/// 判定放在这里、而不是 `ios_platform.dart`:`ios_platform.dart` 需要 import
+/// 本文件里的 [DesktopPlatform],反向再 import 会绕成一对循环依赖。
+bool get isIOSPlatform =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+
+/// 打开文件时的类型筛选。
+///
+/// `file_selector` 的 iOS 实现只认 `uniformTypeIdentifiers`:只给 `extensions`
+/// 的组会直接抛 `ArgumentError`(见 file_selector_ios 的
+/// `_allowedUtiListFromTypeGroups`),UIDocumentPicker 不会退回去看扩展名。
+/// 于是同一处入口按平台给两种表达,而不是在 iOS 上留一个必崩的路径。
+XTypeGroup _openTypeGroup({
+  required String label,
+  required List<String> extensions,
+  required List<String> iosTypes,
+}) => isIOSPlatform
+    ? XTypeGroup(label: label, uniformTypeIdentifiers: iosTypes)
+    : XTypeGroup(label: label, extensions: extensions);
 
 /// On Windows an inactive window is still visible; it simply lacks input focus.
 /// Only hidden/paused/detached windows should defer foreground video playback.
@@ -118,7 +146,7 @@ class DesktopPlatform with WindowListener {
   void _emit(String name, dynamic event) => _events[name]?.add(event);
 
   Future<void> initialize() async {
-    if (!isWindowsDesktop) return;
+    if (!isWindowsDesktop && !isMacOSDesktop) return;
     MediaKit.ensureInitialized();
     await windowManager.ensureInitialized();
     PlatformChannels.invoke = invoke;
@@ -145,7 +173,9 @@ class DesktopPlatform with WindowListener {
         ),
         center: false,
         title: '什锦铺',
-        titleBarStyle: TitleBarStyle.hidden,
+        titleBarStyle: isMacOSDesktop
+            ? TitleBarStyle.normal
+            : TitleBarStyle.hidden,
       ),
       () async {
         await windowManager.setPosition(targetPosition);
@@ -159,18 +189,8 @@ class DesktopPlatform with WindowListener {
         } catch (_) {}
       },
     );
-    _tts.setCompletionHandler(() {
-      final id = _utterance;
-      if (id != null) {
-        _utterance = null;
-        _emit('fqapp/system_tts_events', {'type': 'done', 'id': id});
-      }
-    });
-    _tts.setErrorHandler((dynamic _) {
-      final id = _utterance;
-      _utterance = null;
-      _emit('fqapp/system_tts_events', {'type': 'error', 'id': id});
-    });
+    initializeSpeech();
+    if (isMacOSDesktop) return;
     // Optional system media integration must not prevent reading or startup.
     try {
       await SMTCWindows.initialize();
@@ -206,6 +226,25 @@ class DesktopPlatform with WindowListener {
     for (final host in hosts) {
       await host.dispose();
     }
+  }
+
+  /// 装配系统朗读的完成/错误回调。
+  ///
+  /// 回调把 flutter_tts 的完成/失败翻成 `fqapp/system_tts_events` 的 `done` /
+  /// `error`,与 Android 原生实现是同一份契约。
+  void initializeSpeech() {
+    _tts.setCompletionHandler(() {
+      final id = _utterance;
+      if (id != null) {
+        _utterance = null;
+        _emit('fqapp/system_tts_events', {'type': 'done', 'id': id});
+      }
+    });
+    _tts.setErrorHandler((dynamic _) {
+      final id = _utterance;
+      _utterance = null;
+      _emit('fqapp/system_tts_events', {'type': 'error', 'id': id});
+    });
   }
 
   Widget videoSurface(int id, {Key? key}) {
@@ -341,9 +380,30 @@ class DesktopPlatform with WindowListener {
           );
           _players[id] = host;
           unawaited(
-            host.open(args['cdnUrl'] as String, args['keyHex'] as String),
+            host.open(
+              args['cdnUrl'] as String,
+              args['keyHex'] as String,
+              startPositionMs: args['startPositionMs'],
+            ),
           );
           return {'playerId': id};
+        }
+        if (method == 'reopen') {
+          // 后台切章不能新建 mpv（音频输出初始化会挂住），改为复用同一个
+          // 播放器原地换源；完成时发 `reopened` 事件，由 Dart 侧等待。
+          final rawId = args['id'];
+          final host = rawId is num ? _players[rawId.toInt()] : null;
+          if (host == null) {
+            throw StateError('Player is unavailable for reopen');
+          }
+          unawaited(
+            host.reopen(
+              args['cdnUrl'] as String,
+              args['keyHex'] as String,
+              args['requestId'] as int,
+            ),
+          );
+          return null;
         }
         if (method == 'setKeepScreenOn') {
           await _setAwake(player: args['on'] == true);
@@ -434,13 +494,18 @@ class DesktopPlatform with WindowListener {
           if (path == null) {
             throw PlatformException(code: 'cancelled', message: '已取消保存');
           }
-          return {'path': path, 'public': true};
+          // iOS 的分享面板写的是应用私有临时目录,不能报成「下载目录」。
+          return {'path': path, 'public': !isIOSPlatform};
         }
       case 'fqapp/reader':
         return _reader(method, args);
       case 'fqapp/system_tts':
         return _speech(method, args);
       case 'fqapp/fanqie_account':
+        if (isMacOSDesktop &&
+            const {'login', 'cancelLogin', 'clearSession'}.contains(method)) {
+          return const MethodChannel('fqapp/macos').invokeMethod(method);
+        }
         if (method == 'login') {
           final context = navigatorKey.currentContext;
           if (context == null) {
@@ -470,6 +535,8 @@ class DesktopPlatform with WindowListener {
     switch (method) {
       case 'engines':
         final voices = await _tts.getVoices;
+        // 默认项不是真实音色:选中它时 initialize 退回 setLanguage('zh-CN'),
+        // 由系统挑一个默认中文语音。
         return {
           'defaultEngine': 'windows',
           'engines': [
@@ -496,12 +563,9 @@ class DesktopPlatform with WindowListener {
         } else {
           await _tts.setLanguage('zh-CN');
         }
-        // flutter_tts 的 Windows 实现内部会再 +0.5（SAPI SpeakingRate 的
-        // 0.5 基线），所以这里减掉同一个偏移才是 app 侧的 rate。
-        // 早先是 *0.5，等效 0.5r+0.5：拉满 2.0× 实际只有 1.5×。
-        await _tts.setSpeechRate(
-          ((args['rate'] as num?)?.toDouble() ?? 1) - .5,
-        );
+        // Windows flutter_tts adds the SAPI 0.5 baseline internally.
+        final rate = (args['rate'] as num?)?.toDouble() ?? 1;
+        await _tts.setSpeechRate(rate - .5);
         return 300;
       case 'speak':
         _utterance = args['id'] as String;
@@ -513,13 +577,35 @@ class DesktopPlatform with WindowListener {
           );
         }
         return null;
+      case 'setVolume':
+        // flutter_tts expects 0.0-1.0; the media slider already sends 0..1.
+        await _tts.setVolume(
+          ((args['volume'] as num?)?.toDouble() ?? 1)
+              .clamp(0.0, 1.0)
+              .toDouble(),
+        );
+        return null;
+      case 'pause':
+        // Android's native pause stops the engine but keeps audio focus. The
+        // shared flutter_tts path has no separate pause, so stopping the
+        // current utterance and clearing it is equivalent; the session/focus
+        // stays put until stopListenForeground releases it (AudioSessionBridge).
+        _utterance = null;
+        await _tts.stop();
+        return null;
       case 'stop':
       case 'shutdown':
         _utterance = null;
         await _tts.stop();
         return null;
       case 'settings':
-        await Process.run('explorer.exe', ['ms-settings:speech']);
+        if (isMacOSDesktop) {
+          await Process.run('open', [
+            'x-apple.systempreferences:com.apple.Accessibility-Settings.extension',
+          ]);
+        } else {
+          await Process.run('explorer.exe', ['ms-settings:speech']);
+        }
         return null;
     }
     throw MissingPluginException(method);
@@ -560,7 +646,11 @@ class DesktopPlatform with WindowListener {
       case 'pickFont':
         final file = await openFile(
           acceptedTypeGroups: [
-            const XTypeGroup(label: '字体', extensions: ['ttf', 'otf', 'ttc']),
+            _openTypeGroup(
+              label: '字体',
+              extensions: ['ttf', 'otf', 'ttc'],
+              iosTypes: ['public.font'],
+            ),
           ],
         );
         if (file == null) return null;
@@ -618,6 +708,16 @@ class DesktopPlatform with WindowListener {
       );
       return;
     }
+    if (isIOSPlatform) {
+      // iOS 只有一个进程级亮屏开关,reader/player 两份投票已经在 _setAwake
+      // 里合成为一个值:某一方撤回自己的票,不能让另一方的常亮跟着一起没。
+      if (_readerAwake || _playerAwake) {
+        await WakelockPlus.enable();
+      } else {
+        await WakelockPlus.disable();
+      }
+      return;
+    }
     final call = DynamicLibrary.open('kernel32.dll')
         .lookupFunction<Uint32 Function(Uint32), int Function(int)>(
           'SetThreadExecutionState',
@@ -632,6 +732,16 @@ class DesktopPlatform with WindowListener {
     Uint8List bytes,
     List<String> extensions,
   ) async {
+    // iOS 没有「另存为」面板(file_selector_ios 没实现 getSaveLocation),
+    // 改成写临时文件再弹系统分享面板,由用户决定存到「文件」、发出去还是
+    // 取消。返回的是分享文件在**应用私有临时目录**里的路径,调用方不能把
+    // 它当成「下载目录」。
+    if (isIOSPlatform) {
+      return const MethodChannel('fqapp/ios_files').invokeMethod<String>(
+        'saveFile',
+        {'name': _safeName(name), 'bytes': bytes},
+      );
+    }
     final location = await getSaveLocation(
       suggestedName: _safeName(name),
       acceptedTypeGroups: [XTypeGroup(label: '文件', extensions: extensions)],
@@ -754,7 +864,11 @@ class DesktopPlatform with WindowListener {
       case 'openBackup':
         final selected = await openFile(
           acceptedTypeGroups: [
-            const XTypeGroup(label: '备份文件', extensions: ['json']),
+            _openTypeGroup(
+              label: '备份文件',
+              extensions: ['json'],
+              iosTypes: ['public.json'],
+            ),
           ],
         );
         if (selected == null) return null;
@@ -816,7 +930,11 @@ class DesktopPlatform with WindowListener {
   Future<Map<String, dynamic>?> pickBook() async {
     final file = await openFile(
       acceptedTypeGroups: [
-        const XTypeGroup(label: '本地书籍', extensions: ['txt', 'epub']),
+        _openTypeGroup(
+          label: '本地书籍',
+          extensions: ['txt', 'epub'],
+          iosTypes: ['public.plain-text', 'org.idpf.epub-container'],
+        ),
       ],
     );
     if (file == null) return null;
@@ -877,45 +995,207 @@ String decodeDesktopText(Uint8List bytes) {
   try {
     return utf8.decode(bytes).replaceFirst(RegExp('^\uFEFF'), '');
   } on FormatException {
-    final convert = DynamicLibrary.open('kernel32.dll')
-        .lookupFunction<
-          Int32 Function(
-            Uint32,
-            Uint32,
-            Pointer<Uint8>,
-            Int32,
-            Pointer<Uint16>,
-            Int32,
-          ),
-          int Function(int, int, Pointer<Uint8>, int, Pointer<Uint16>, int)
-        >('MultiByteToWideChar');
-    final input = calloc<Uint8>(bytes.length);
-    input.asTypedList(bytes.length).setAll(0, bytes);
-    Pointer<Uint16> output = nullptr;
-    try {
-      final length = convert(54936, 0, input, bytes.length, nullptr, 0);
-      if (length == 0) throw const FormatException('无法识别 TXT 编码');
-      output = calloc<Uint16>(length);
-      if (convert(54936, 0, input, bytes.length, output, length) == 0) {
-        throw const FormatException('无法读取 TXT');
-      }
-      return String.fromCharCodes(output.asTypedList(length));
-    } finally {
-      calloc.free(input);
-      if (output != nullptr) calloc.free(output);
-    }
+    // 中文 TXT 大量是 GBK/GB18030。Windows 上有系统转换 API,其余平台只能
+    // 走系统 libiconv —— 早先这里无条件 `DynamicLibrary.open('kernel32.dll')`,
+    // 在 iOS/macOS 上必然打不开,导入 GB18030 的 TXT 只剩一句失败的提示。
+    return Platform.isWindows
+        ? _decodeGb18030Windows(bytes)
+        : _decodeGb18030Iconv(bytes);
   }
 }
+
+/// GB18030 → UTF-16,走 Windows 的 `MultiByteToWideChar`(代码页 54936)。
+///
+/// flags=0 表示宽松转换:遇到非法字节用 U+FFFD 顶替,而不是整段失败。
+String _decodeGb18030Windows(Uint8List bytes) {
+  final convert = DynamicLibrary.open('kernel32.dll')
+      .lookupFunction<
+        Int32 Function(
+          Uint32,
+          Uint32,
+          Pointer<Uint8>,
+          Int32,
+          Pointer<Uint16>,
+          Int32,
+        ),
+        int Function(int, int, Pointer<Uint8>, int, Pointer<Uint16>, int)
+      >('MultiByteToWideChar');
+  final input = calloc<Uint8>(bytes.length);
+  input.asTypedList(bytes.length).setAll(0, bytes);
+  Pointer<Uint16> output = nullptr;
+  try {
+    final length = convert(54936, 0, input, bytes.length, nullptr, 0);
+    if (length == 0) throw const FormatException('无法识别 TXT 编码');
+    output = calloc<Uint16>(length);
+    if (convert(54936, 0, input, bytes.length, output, length) == 0) {
+      throw const FormatException('无法读取 TXT');
+    }
+    return String.fromCharCodes(output.asTypedList(length));
+  } finally {
+    calloc.free(input);
+    if (output != nullptr) calloc.free(output);
+  }
+}
+
+typedef _IconvOpenNative = Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _IconvOpenDart = Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _IconvNative =
+    IntPtr Function(
+      Pointer<Void>,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+    );
+typedef _IconvDart =
+    int Function(
+      Pointer<Void>,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+      Pointer<Pointer<Uint8>>,
+      Pointer<IntPtr>,
+    );
+typedef _IconvCloseNative = Int32 Function(Pointer<Void>);
+typedef _IconvCloseDart = int Function(Pointer<Void>);
+typedef _ErrnoNative = Pointer<Int32> Function();
+typedef _ErrnoDart = Pointer<Int32> Function();
+
+/// `iconv_open` 失败时返回 `(iconv_t)-1`,也就是整字全是 1 的指针。
+///
+/// Dart 把这个字读成有符号整数,所以哨兵只等于 -1:拿 `>= 0` 之类的判断会
+/// 把失败当成成功,然后把这个假描述符交给 `iconv`。
+const _iconvInvalid = -1;
+
+/// 输出缓冲单轮大小。写满时 `iconv` 报 E2BIG,续下一轮。
+const _iconvChunk = 1 << 16;
+
+/// libc 里 errno 的访问器各平台不同名:Apple 是 `__error`,glibc/musl 是
+/// `__errno_location`,bionic 是 `__errno`。
+Pointer<Int32> Function() _errnoAccessor(DynamicLibrary libc) {
+  for (final name in const ['__error', '__errno_location', '__errno']) {
+    try {
+      return libc.lookupFunction<_ErrnoNative, _ErrnoDart>(name);
+    } on ArgumentError {
+      continue;
+    }
+  }
+  throw const FormatException('无法识别 TXT 编码');
+}
+
+/// GB18030 → UTF-8,走系统 libiconv。
+///
+/// iOS/macOS 的 libiconv 在 libSystem 里、随进程一起加载,所以能从
+/// `DynamicLibrary.process()` 的全局符号里查到(iOS 不允许像桌面那样
+/// dlopen 系统库;`-liconv` 只负责让链接器认这个库)。
+String _decodeGb18030Iconv(Uint8List bytes) {
+  final libc = DynamicLibrary.process();
+  final open = libc.lookupFunction<_IconvOpenNative, _IconvOpenDart>(
+    'iconv_open',
+  );
+  final convert = libc.lookupFunction<_IconvNative, _IconvDart>('iconv');
+  final close = libc.lookupFunction<_IconvCloseNative, _IconvCloseDart>(
+    'iconv_close',
+  );
+  final errno = _errnoAccessor(libc);
+  // E2BIG:输出缓冲不够。POSIX 里各平台一致是 7。
+  const e2big = 7;
+  final target = 'UTF-8'.toNativeUtf8();
+  Pointer<Void> descriptor = nullptr;
+  try {
+    // 各平台库里的编码名不完全一致:GB18030 覆盖 GBK/CP936,缺了再退一级。
+    for (final name in const ['GB18030', 'GBK', 'CP936']) {
+      final source = name.toNativeUtf8();
+      try {
+        descriptor = open(target, source);
+      } finally {
+        // iconv_open 自己复制编码名,这里可以立刻释放。
+        calloc.free(source);
+      }
+      if (descriptor != nullptr && descriptor.address != _iconvInvalid) break;
+    }
+  } finally {
+    calloc.free(target);
+  }
+  if (descriptor == nullptr || descriptor.address == _iconvInvalid) {
+    throw const FormatException('无法识别 TXT 编码');
+  }
+  final input = calloc<Uint8>(bytes.length);
+  input.asTypedList(bytes.length).setAll(0, bytes);
+  final inPtr = calloc<Pointer<Uint8>>()..value = input;
+  final inLeft = calloc<IntPtr>()..value = bytes.length;
+  final outBuf = calloc<Uint8>(_iconvChunk);
+  final outPtr = calloc<Pointer<Uint8>>();
+  final outLeft = calloc<IntPtr>();
+  // 输出缓冲每轮复用,而 [BytesBuilder] 默认会复制 add 进来的那一段,所以
+  // 下一轮覆盖 outBuf 不会动到已经收下的字节。
+  final builder = BytesBuilder();
+  try {
+    while (inLeft.value > 0) {
+      outPtr.value = outBuf;
+      outLeft.value = _iconvChunk;
+      final result = convert(descriptor, inPtr, inLeft, outPtr, outLeft);
+      final produced = _iconvChunk - outLeft.value;
+      if (produced > 0) builder.add(outBuf.asTypedList(produced));
+      // 成功:iconv 只有在吃完所有输入时才不返回 -1。
+      if (result != -1) break;
+      // 失败必须看 errno:只有 E2BIG(输出写满)才续下一轮。EILSEQ/EINVAL
+      // 说明这段字节不是 GB18030,已经产出的半截文本不能当成导入成功。
+      if (errno().value == e2big && produced > 0) continue;
+      throw const FormatException('无法识别 TXT 编码');
+    }
+  } finally {
+    close(descriptor);
+    calloc.free(input);
+    calloc.free(inPtr);
+    calloc.free(inLeft);
+    calloc.free(outBuf);
+    calloc.free(outPtr);
+    calloc.free(outLeft);
+  }
+  return utf8.decode(builder.takeBytes());
+}
+
+/// `create` 下发的续播起点（`startPositionMs`，> 0 才有）落到 media_kit 的
+/// [Media.start] 上。
+///
+/// media_kit 在 mpv 的 on_load 钩子里把它设成 `start` 属性，即 prepare 前生效，
+/// 与 Android 端约定一致；Dart 侧 `NativePlayer` 也已按起点显示进度和弹幕锚点。
+/// 加密流走本地 CENC 代理，起点处的读取是普通的 `Range: bytes=N-` 请求，
+/// 与拖动进度条走同一条路。
+@visibleForTesting
+Media desktopPlaybackMedia(String uri, Object? startPositionMs) {
+  final startMs = startPositionMs is num ? startPositionMs.toInt() : 0;
+  return Media(
+    uri,
+    start: startMs > 0 ? Duration(milliseconds: startMs) : null,
+  );
+}
+
+/// 为刚建好的 media_kit [VideoController] 请求一帧。
+///
+/// `VideoController` 构造时用 `addPostFrameCallback` 推迟纹理创建，
+/// `Player.open` 又会等 `VideoController` 初始化完成；而 `addPostFrameCallback`
+/// 本身不请求帧。窗口静止时（例如 Windows 短剧 feed 起播第一集，画面上只有
+/// 一张静态封面），没有任何东西请求新帧，`open` 就一直挂着，直到鼠标划过
+/// 窗口触发重绘，或 Dart 侧 25 秒的创建超时报「播放失败」。后续集数不受影响，
+/// 因为正在播的视频会持续驱动帧。Windows 与 Linux 都会遇到。
+@visibleForTesting
+void requestVideoControllerFrame() => WidgetsBinding.instance.scheduleFrame();
+
+/// 诊断构建开关：`--dart-define=FQAPP_PLAYER_DIAGNOSTICS=true` 时把 mpv 日志
+/// 放宽到 info 级写进应用日志，用来排查「某些剧集播不了」。产品构建不开。
+const desktopPlayerDiagnostics = bool.fromEnvironment(
+  'FQAPP_PLAYER_DIAGNOSTICS',
+);
 
 class _DesktopPlayer {
   _DesktopPlayer(this.id, this.emit) {
     video = VideoController(player);
-    // media_kit initializes textures after a frame, including on an idle window.
-    if (defaultTargetPlatform == TargetPlatform.linux) {
-      WidgetsBinding.instance.scheduleFrame();
-    }
+    requestVideoControllerFrame();
     void event(String type, dynamic value) {
-      if (!disposed) emit({'playerId': id, 'type': type, 'value': value});
+      if (!disposed && !_reopening) {
+        emit({'playerId': id, 'type': type, 'value': value});
+      }
     }
 
     subscriptions.addAll([
@@ -929,8 +1209,18 @@ class _DesktopPlayer {
       player.stream.completed.listen((v) => event('completed', v)),
       player.stream.width.listen((_) => _size()),
       player.stream.height.listen((_) => _size()),
-      player.stream.error.listen(
-        (_) => event('error', {'message': '媒体播放失败，请重试或切换清晰度'}),
+      player.stream.error.listen((message) {
+        // 界面只给通用提示；原始错误（解码器、HTTP 状态、解密）留在日志里排查。
+        AppLog.w('desktop-player', 'id=$id mpv error: $message');
+        event('error', {'message': '媒体播放失败，请重试或切换清晰度'});
+      }),
+      // 默认只有 error 级会到这里；诊断构建放宽到 info，能看到开流、
+      // 选轨、编码格式、硬解是否生效等起播过程。
+      player.stream.log.listen(
+        (log) => AppLog.d(
+          'mpv',
+          'id=$id [${log.prefix}] ${log.level}: ${log.text.trimRight()}',
+        ),
       ),
     ]);
     unawaited(
@@ -939,13 +1229,19 @@ class _DesktopPlayer {
   }
   final int id;
   final void Function(Map<String, dynamic>) emit;
-  final player = Player();
+  final player = Player(
+    configuration: const PlayerConfiguration(
+      logLevel: desktopPlayerDiagnostics ? MPVLogLevel.info : MPVLogLevel.error,
+    ),
+  );
   late final VideoController video;
   final subscriptions = <StreamSubscription<dynamic>>[];
   final ready = Completer<void>();
   DesktopMedia? media;
   bool disposed = false;
-  Future<void> open(String url, String key) async {
+  bool _reopening = false;
+  Future<void> _reopenQueue = Future<void>.value();
+  Future<void> open(String url, String key, {Object? startPositionMs}) async {
     ready.future.ignore();
     try {
       var playbackUrl = url;
@@ -961,7 +1257,10 @@ class _DesktopPlayer {
       // Plain audio/video follows the original URI player contract. Some
       // public audio origins return 200 only and must not require CENC Range I/O.
       if (disposed) return;
-      await player.open(Media(playbackUrl), play: false);
+      await player.open(
+        desktopPlaybackMedia(playbackUrl, startPositionMs),
+        play: false,
+      );
       AppLog.d('desktop-player', 'id=$id opened paused');
       if (disposed) return;
       ready.complete();
@@ -974,6 +1273,72 @@ class _DesktopPlayer {
         emit({'playerId': id, 'type': 'error', 'value': value});
       }
       media?.close();
+    }
+  }
+
+  /// 复用当前 mpv 实例换源，新源打开后才释放旧代理会话。
+  ///
+  /// 这条路径专门给 iOS 后台用：后台新建 `Player()` 会卡在音频输出初始化
+  /// （实测 25 秒超时都回不来），而同一个实例 `open()` 新地址是可行的。
+  Future<void> reopen(String url, String key, int request) {
+    final operation = _reopenQueue.then((_) => _reopen(url, key, request));
+    _reopenQueue = operation.catchError((Object _) {});
+    return operation;
+  }
+
+  Future<void> _reopen(String url, String key, int request) async {
+    if (disposed) return;
+    DesktopMedia? nextMedia;
+    final previousMedia = media;
+    _reopening = true;
+    try {
+      var playbackUrl = url;
+      if (key.isNotEmpty) {
+        final session = await DesktopMedia.open(url, key);
+        nextMedia = session;
+        if (disposed) {
+          session.close();
+          return;
+        }
+        playbackUrl = session.url;
+      }
+      if (disposed) return;
+      await player.open(desktopPlaybackMedia(playbackUrl, null), play: false);
+      AppLog.d('desktop-player', 'id=$id reopened paused');
+      if (disposed) return;
+      media = nextMedia;
+      previousMedia?.close();
+      _reopening = false;
+      for (final entry in {
+        'position': player.state.position.inMilliseconds,
+        'duration': player.state.duration.inMilliseconds,
+        'playing': false,
+        'playWhenReady': false,
+        'completed': false,
+      }.entries) {
+        emit({'playerId': id, 'type': entry.key, 'value': entry.value});
+      }
+      emit({
+        'playerId': id,
+        'type': 'reopened',
+        'value': id,
+        'requestId': request,
+      });
+      _size();
+    } catch (error) {
+      nextMedia?.close();
+      final value = desktopOpenFailure(id, error);
+      if (!disposed) {
+        emit({
+          'playerId': id,
+          'type': 'error',
+          'value': value,
+          'requestId': request,
+        });
+      }
+    } finally {
+      _reopening = false;
+      if (disposed) nextMedia?.close();
     }
   }
 
