@@ -65,11 +65,11 @@ struct Entropy {
     message: u32,
 }
 
-fn le32(value: u32) -> [u8; 4] {
+pub(crate) fn le32(value: u32) -> [u8; 4] {
     value.to_le_bytes()
 }
 
-fn md5_bytes(data: &[u8]) -> [u8; 16] {
+pub(crate) fn md5_bytes(data: &[u8]) -> [u8; 16] {
     let digest = Md5::digest(data);
     let mut output = [0u8; 16];
     output.copy_from_slice(&digest);
@@ -114,12 +114,14 @@ const fn zigzag(value: i64) -> u64 {
     }
 }
 
-enum Field {
+pub(crate) enum Field {
     Sint(i64),
     Bytes(Vec<u8>),
+    /// wire type 5 (32-bit float)，绿果 Medusa device proto field 16..21 用。
+    Float(f32),
 }
 
-fn proto(fields: &[(u32, Field)]) -> Vec<u8> {
+pub(crate) fn proto(fields: &[(u32, Field)]) -> Vec<u8> {
     let mut output = Vec::new();
     for (tag, field) in fields {
         match field {
@@ -135,16 +137,20 @@ fn proto(fields: &[(u32, Field)]) -> Vec<u8> {
                 varint(value.len() as u64, &mut output);
                 output.extend_from_slice(value);
             }
+            Field::Float(value) => {
+                varint(((*tag as u64) << 3) | 5, &mut output);
+                output.extend_from_slice(&value.to_le_bytes());
+            }
         }
     }
     output
 }
 
-fn string_field(tag: u32, value: &str) -> (u32, Field) {
+pub(crate) fn string_field(tag: u32, value: &str) -> (u32, Field) {
     (tag, Field::Bytes(value.as_bytes().to_vec()))
 }
 
-fn bytes_field(tag: u32, value: &[u8]) -> (u32, Field) {
+pub(crate) fn bytes_field(tag: u32, value: &[u8]) -> (u32, Field) {
     (tag, Field::Bytes(value.to_vec()))
 }
 
@@ -160,7 +166,7 @@ fn get_iv(initial: u32, data: &[u8]) -> u32 {
     value
 }
 
-fn branch_iv(query_hash: &[u8; 32], body_md5: &[u8; 16], ts: u32) -> u32 {
+pub(crate) fn branch_iv(query_hash: &[u8; 32], body_md5: &[u8; 16], ts: u32) -> u32 {
     let step = get_iv(0x2023_0928, query_hash);
     let step = get_iv(step, body_md5);
     get_iv(step, &le32(ts))
@@ -181,7 +187,7 @@ fn sum_md5(data: &[u8; 16]) -> u32 {
     (check | 4) ^ 0x0100_0000
 }
 
-fn hash_f13_v5(query_hash: &[u8; 32], body_md5: &[u8; 16], ts: u32) -> [u8; 20] {
+pub(crate) fn hash_f13_v5(query_hash: &[u8; 32], body_md5: &[u8; 16], ts: u32) -> [u8; 20] {
     // The seed, schedule, state layout and tag are V5 wire constants from the
     // public implementations above. They are intentionally transcribed with
     // explicit indices; do not "simplify" them into another hash family.
@@ -268,7 +274,7 @@ fn hash_f13_v5(query_hash: &[u8; 32], body_md5: &[u8; 16], ts: u32) -> [u8; 20] 
     output
 }
 
-fn xmxor(data: &[u8], key: &[u8]) -> Vec<u8> {
+pub(crate) fn xmxor(data: &[u8], key: &[u8]) -> Vec<u8> {
     let length = data.len();
     let mut encoded = vec![0u8; length];
 
@@ -305,7 +311,7 @@ fn xmxor(data: &[u8], key: &[u8]) -> Vec<u8> {
     encoded
 }
 
-struct AesV5 {
+pub(crate) struct AesV5 {
     sbox: [u8; 256],
     con: [usize; 4],
     order: [usize; 16],
@@ -313,7 +319,7 @@ struct AesV5 {
 }
 
 impl AesV5 {
-    fn new(key: &[u8; 16], ts: u32) -> Self {
+    pub(crate) fn new(key: &[u8; 16], ts: u32) -> Self {
         const INITIAL: [u32; 4] = [0xbbb5_de72, 0xd463_8d5b, 0x92a5_f73b, 0x89f8_a1c9];
         const CON: [[usize; 4]; 4] = [[2, 0, 3, 1], [1, 3, 2, 0], [3, 2, 1, 0], [2, 3, 1, 0]];
         const ORDER: [[usize; 16]; 4] = [
@@ -445,7 +451,7 @@ impl AesV5 {
     }
 
     #[allow(clippy::needless_range_loop)] // The bit positions are protocol data, not iterator order.
-    fn encrypt(&self, source: &[u8], iv: &[u8; 16]) -> Result<Vec<u8>, String> {
+    pub(crate) fn encrypt(&self, source: &[u8], iv: &[u8; 16]) -> Result<Vec<u8>, String> {
         const WIRE: [u8; 8] = [6, 5, 3, 4, 2, 7, 1, 0];
         const COMPACT: [u8; 8] = [1, 7, 3, 6, 2, 0, 4, 5];
 

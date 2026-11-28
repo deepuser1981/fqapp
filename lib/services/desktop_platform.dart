@@ -151,6 +151,9 @@ class DesktopPlatform with WindowListener {
         await windowManager.setPosition(targetPosition);
         await windowManager.show();
         await windowManager.focus();
+        // show() 之后系统可能重建非客户区，再钉一次 hidden，避免首帧就出现
+        // 系统标题栏与应用自绘顶栏并存（两套窗口按钮）。
+        await ensureHiddenTitleBar();
         try {
           maximized.value = await windowManager.isMaximized();
         } catch (_) {}
@@ -225,10 +228,25 @@ class DesktopPlatform with WindowListener {
     } catch (_) {}
     fullscreen.value = value;
     if (!value) {
+      // 退全屏后系统会按 GWL_STYLE 重画非客户区，Windows 上会重新露出系统
+      // 标题栏（= 第二套最小化/最大化/关闭），这里补回 hidden。
+      await ensureHiddenTitleBar();
       try {
         maximized.value = await windowManager.isMaximized();
       } catch (_) {}
     }
+  }
+
+  /// 把窗口钉回「无系统标题栏」形态。
+  ///
+  /// Windows 上 `TitleBarStyle.hidden` 只做一次 `SWP_FRAMECHANGED`，
+  /// 从小窗（frameless）/全屏/最大化切回来时系统可能重画标题栏，叠出两套
+  /// 窗口按钮。所有会改动窗口框架的路径收尾都应调一次本方法。
+  Future<void> ensureHiddenTitleBar() async {
+    if (!isWindowsDesktop) return;
+    try {
+      await windowManager.setTitleBarStyle(TitleBarStyle.hidden);
+    } catch (_) {}
   }
 
   Future<void> minimizeWindow() async {

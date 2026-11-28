@@ -9,9 +9,11 @@ pub mod abogus;
 pub mod argus;
 pub mod gorgon;
 pub mod ladon;
+pub(crate) mod medusa_v5;
 pub mod protobuf;
 pub mod simon;
 pub mod sm3;
+pub mod v3;
 pub mod v5;
 mod v5_tables;
 

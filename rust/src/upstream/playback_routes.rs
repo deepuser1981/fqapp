@@ -43,6 +43,14 @@ pub(crate) enum Door {
     /// `GET /reading/bookapi/video_tab/multi_video_model/v1/` signed with the
     /// regular request signer; the official app keeps this path.
     VideoTab,
+    /// 绿果式 dr_scene 动态门：`POST /novel/player/multi_video_model/{dr_scene}/v1/`。
+    /// dr_scene 来自远端 playback-config + settings（默认 `default`），与固定
+    /// `player/v1` 门并存：上游按路径/设备分流时，此门可能仍然放行。
+    DynamicScene,
+    /// 账号态门：登录后带 Cookie + V3 签名打同一个 multi_video_model 路径
+    /// （绿果 playback_account.go 的 PlaybackV2）。只有绑定过会话才进线路表，
+    /// 且永远排在最后——它失败就落回匿名门。
+    Account,
 }
 
 /// One independently-tracked playback route.
@@ -56,7 +64,7 @@ pub(crate) struct Route {
 impl Route {
     pub fn host(self) -> &'static str {
         match self.door {
-            Door::V5Player => V5_PLAYER_HOST,
+            Door::V5Player | Door::DynamicScene | Door::Account => V5_PLAYER_HOST,
             Door::VideoTab => VIDEO_TAB_HOSTS
                 .get(self.host_index as usize)
                 .copied()
@@ -69,20 +77,63 @@ impl Route {
         match self.door {
             Door::V5Player => "v5",
             Door::VideoTab => "tab-b",
+            Door::DynamicScene => "dynamic",
+            Door::Account => "account",
         }
     }
 }
 
 /// Every route the playback chain may use, in preference order.
+///
+/// 顺序来自远端 playback-config 的 `routes`（绿果 v2.1.0 同语义）：`dynamic`
+/// → DynamicScene 门，`legacy` → V5Player 门（地址由 `legacy.endpoint` 决定），
+/// `videotab` → VideoTab 门。配置未安装/清空时回退内置 `dynamic → legacy →
+/// videotab`，保证任何情况下都不比原来少一条线路。绑定过登录会话时，末尾再
+/// 追加 account 门。
 pub(crate) fn routes() -> Vec<Route> {
-    let mut all = vec![Route {
-        door: Door::V5Player,
-        host_index: 0,
-    }];
-    all.extend((0..VIDEO_TAB_HOSTS.len()).map(|index| Route {
-        door: Door::VideoTab,
-        host_index: index as u8,
-    }));
+    use crate::upstream::playback_config;
+    let config = playback_config::current();
+    let mut all = Vec::new();
+    for name in config.effective_routes() {
+        match name {
+            playback_config::ROUTE_DYNAMIC => all.push(Route {
+                door: Door::DynamicScene,
+                host_index: 0,
+            }),
+            playback_config::ROUTE_LEGACY => all.push(Route {
+                door: Door::V5Player,
+                host_index: 0,
+            }),
+            playback_config::ROUTE_VIDEOTAB => all.extend((0..VIDEO_TAB_HOSTS.len()).map(|index| {
+                Route {
+                    door: Door::VideoTab,
+                    host_index: index as u8,
+                }
+            })),
+            _ => {}
+        }
+    }
+    if all.is_empty() {
+        all.push(Route {
+            door: Door::DynamicScene,
+            host_index: 0,
+        });
+        all.push(Route {
+            door: Door::V5Player,
+            host_index: 0,
+        });
+        all.extend((0..VIDEO_TAB_HOSTS.len()).map(|index| Route {
+            door: Door::VideoTab,
+            host_index: index as u8,
+        }));
+    }
+    // 账号态门只在线路末尾追加：登录后多一次机会，失败就落回上面的匿名门。
+    if crate::upstream::account_session::current().is_some() {
+        all.push(Route {
+            door: Door::Account,
+            host_index: 0,
+        });
+    }
     all
 }
 
@@ -372,8 +423,10 @@ mod tests {
 
     #[test]
     fn route_tags_stay_short_and_address_free() {
+        // 顺序来自远端 playback-config.routes；内置默认是
+        // dynamic → videotab → legacy，与绿果 v2.1.0 的默认顺序一致。
         let tags: Vec<&str> = routes().iter().map(|route| route.tag()).collect();
-        assert_eq!(tags, vec!["v5", "tab-b"]);
+        assert_eq!(tags, vec!["dynamic", "tab-b", "v5"]);
         assert!(tags.iter().all(|tag| !tag.contains("fqnovel")));
         assert!(routes()
             .iter()

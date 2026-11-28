@@ -174,6 +174,9 @@ pub(crate) async fn init_core(
     // that names only one of the two spellings of the version.
     crate::device::register::set_upstream_identity(cfg.upstream.clone());
     let root = resolve_runtime_dir(&config_path, &runtime_dir);
+    // 绿果式远端取流配置：启动时读取磁盘快照 + 立即刷新一次，之后每 5 分钟自动更新。
+    // 失败只保留旧配置，绝不影响 core 启动。
+    crate::upstream::playback_config::install_global(&root);
     let src_dir = root.join("src");
     let _ = std::fs::create_dir_all(&src_dir);
     // P1-7 one-time sweep: remove plaintext video cache files left by the

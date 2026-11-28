@@ -134,6 +134,13 @@ pub async fn handle(ctx: &Ctx, req: &Request) -> Response {
         Ok(device) => device,
         Err(_) => return failure(503, "采集所需设备不可用，请重新开始采集"),
     };
+    // 登录态顺带绑给账号取流门（进程内、不落盘）。这一步失败不影响采集本身。
+    let _ = crate::upstream::account_session::bind(
+        cookie,
+        Some(&device.device_id),
+        Some(&device.install_id),
+        Some(&device.cdid),
+    );
     // Paths and methods come exclusively from the inspected official RPCs.
     // No caller-provided URL, path, method, or upstream headers are accepted.
     let (method, path) = match input.resource {

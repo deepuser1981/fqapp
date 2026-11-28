@@ -7,6 +7,7 @@
 pub mod crypto;
 pub mod pool_crypto;
 pub mod register;
+pub(crate) mod minireel;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

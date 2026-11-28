@@ -1,0 +1,6 @@
+[target.aarch64-unknown-linux-ohos]
+linker = "D:\\AI\\toolchains\\ohos-native\\llvm\\bin\\clang.exe"
+rustflags = [
+  "-C", "link-arg=--target=aarch64-linux-ohos",
+  "-C", "link-arg=--sysroot=D:\\AI\\toolchains\\ohos-native\\sysroot",
+]

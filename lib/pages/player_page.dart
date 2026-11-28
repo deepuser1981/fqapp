@@ -2130,7 +2130,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     DesktopPlatform.miniMode.value = false;
     try {
       await windowManager.setAlwaysOnTop(false);
-      await windowManager.setTitleBarStyle(TitleBarStyle.normal);
+      // 小窗退出必须回到 hidden：normal 会把系统标题栏连同一套系统按钮放回来，
+      // 和应用自绘的 DesktopWindowBar 叠成两套最小化/最大化/关闭（1.0.206 修）。
+      await windowManager.setTitleBarStyle(TitleBarStyle.hidden);
       if (_savedBounds != null) await windowManager.setBounds(_savedBounds!);
       await windowManager.setTitle(_savedTitle);
       if (_savedMaximized) await windowManager.maximize();

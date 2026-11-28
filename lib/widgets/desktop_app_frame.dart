@@ -105,7 +105,8 @@ class DesktopAppFrame extends StatelessWidget {
             ),
           ),
         );
-      },
+        },
+      ),
     ),
   );
 }

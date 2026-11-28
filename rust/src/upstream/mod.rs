@@ -5,6 +5,8 @@ pub mod client;
 pub mod cm;
 pub mod dh;
 pub mod http;
+pub(crate) mod account_session;
+pub(crate) mod playback_config;
 pub(crate) mod playback_routes;
 pub(crate) mod playback_trace;
 

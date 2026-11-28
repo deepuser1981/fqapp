@@ -45,6 +45,16 @@ static STREAM_TRACE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::
 const V5_PLAYER_URL: &str =
     "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1";
 
+/// legacy 门的实际地址：远端 `playback-config.legacy.endpoint` 优先，缺省或
+/// 校验不过时回退内置 `/multi_video_model/player/v1`（绿果 v2.1.0 语义）。
+fn legacy_door_url() -> String {
+    crate::upstream::playback_config::current()
+        .legacy_endpoint()
+        .map(str::to_string)
+        .unwrap_or_else(|| V5_PLAYER_URL.to_string())
+}
+
+
 /// The official app's `GET` playback-model door carrying the model list, used
 /// as the second attempt when the v5 player door answers an empty body.
 const VIDEO_TAB_PLAYER_PATH: &str = "/reading/bookapi/video_tab/multi_video_model/v1/";
@@ -312,17 +322,21 @@ fn handle_video<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult
 }
 
 fn v5_playback_body(video_id: &str) -> ApiResult<Vec<u8>> {
+    // 参数来自远端 playback-config 的 legacy 段（绿果 v2.1.0 的 PlayMultiModel）。
+    // 修复点：此前 device_level/video_platform/need_all 写死在源码里，远端改配置
+    // 拉不动——这三项正是上游分流与档位的关键旋钮。
+    let config = crate::upstream::playback_config::current();
     let plain = serde_json::to_vec(&json!({
         "biz_param": {
             "detail_page_version": 0,
-            "device_level": 1,
+            "device_level": config.legacy_device_level(),
             "disable_digg_stat": false,
             "disable_video_relate_book": false,
-            "need_all_video_definition": true,
+            "need_all_video_definition": config.legacy_need_all(),
             "need_mp4_align": false,
             "use_os_player": false,
             "use_server_dns": false,
-            "video_platform": 1024,
+            "video_platform": config.legacy_video_platform(),
         },
         "mixed_video_id_map": {
             "1004": [video_id],
@@ -426,29 +440,61 @@ async fn attempt_playback_route(
 ) -> PlaybackAttempt {
     use crate::upstream::playback_routes::Door;
     match route.door {
-        Door::V5Player => match tokio::time::timeout_at(
-            deadline,
-            ctx.up.v5_playback_with_device(V5_PLAYER_URL, body, pin),
-        )
-        .await
-        {
-            Err(_) => PlaybackAttempt {
-                outcome: DoorOutcome::Deadline,
-                device_id: None,
-            },
-            Ok(Ok((data, device))) => PlaybackAttempt {
-                outcome: if data.is_empty() {
-                    DoorOutcome::Empty
-                } else {
-                    DoorOutcome::Body(data)
+        Door::V5Player | Door::DynamicScene => {
+            if route.door == Door::DynamicScene {
+                // 绿果式拉闸取流：单集设备 + Medusa V5，路径 default/v1。
+                return match tokio::time::timeout_at(
+                    deadline,
+                    crate::device::minireel::fetch_dynamic_scene(video_id),
+                )
+                .await
+                {
+                    Err(_) => PlaybackAttempt {
+                        outcome: DoorOutcome::Deadline,
+                        device_id: None,
+                    },
+                    Ok(Ok(data)) => {
+                        let outcome = if data.is_empty() {
+                            DoorOutcome::Empty
+                        } else {
+                            DoorOutcome::Body(data)
+                        };
+                        PlaybackAttempt {
+                            outcome,
+                            device_id: None,
+                        }
+                    }
+                    Ok(Err(_)) => PlaybackAttempt {
+                        outcome: DoorOutcome::Failed,
+                        device_id: None,
+                    },
+                };
+            }
+            let url = legacy_door_url();
+            match tokio::time::timeout_at(
+                deadline,
+                ctx.up.v5_playback_with_device(&url, body, pin),
+            )
+            .await
+            {
+                Err(_) => PlaybackAttempt {
+                    outcome: DoorOutcome::Deadline,
+                    device_id: None,
                 },
-                device_id: Some(device.device_id),
-            },
-            Ok(Err(_)) => PlaybackAttempt {
-                outcome: DoorOutcome::Failed,
-                device_id: None,
-            },
-        },
+                Ok(Ok((data, device))) => PlaybackAttempt {
+                    outcome: if data.is_empty() {
+                        DoorOutcome::Empty
+                    } else {
+                        DoorOutcome::Body(data)
+                    },
+                    device_id: Some(device.device_id),
+                },
+                Ok(Err(_)) => PlaybackAttempt {
+                    outcome: DoorOutcome::Failed,
+                    device_id: None,
+                },
+            }
+        }
         Door::VideoTab => {
             let base = format!("{}{}", route.host(), VIDEO_TAB_PLAYER_PATH);
             let extra = video_tab_query(video_id);
@@ -478,6 +524,39 @@ async fn attempt_playback_route(
                         },
                     }
                 }
+                Ok(Err(_)) => PlaybackAttempt {
+                    outcome: DoorOutcome::Failed,
+                    device_id: None,
+                },
+            }
+        }
+        Door::Account => {
+            // 账号态门：Cookie + V3 签名。失败一律当作普通失败，调度器会落回
+            // 匿名门；它没有可轮换的身份，所以不参与 device_id 记账。
+            let config = crate::upstream::playback_config::current();
+            match tokio::time::timeout_at(
+                deadline,
+                super::video_account::fetch_account_playback(
+                    video_id,
+                    config.legacy_need_all(),
+                    config.legacy_video_platform(),
+                    deadline,
+                ),
+            )
+            .await
+            {
+                Err(_) => PlaybackAttempt {
+                    outcome: DoorOutcome::Deadline,
+                    device_id: None,
+                },
+                Ok(Ok(data)) => PlaybackAttempt {
+                    outcome: if data.is_empty() {
+                        DoorOutcome::Empty
+                    } else {
+                        DoorOutcome::Body(data)
+                    },
+                    device_id: None,
+                },
                 Ok(Err(_)) => PlaybackAttempt {
                     outcome: DoorOutcome::Failed,
                     device_id: None,
@@ -571,7 +650,11 @@ async fn fetch_playback_model(
                 && !reprobed
                 && !route_parked
                 && !speculative
-                && route.door == crate::upstream::playback_routes::Door::V5Player
+                && matches!(
+                    route.door,
+                    crate::upstream::playback_routes::Door::V5Player
+                        | crate::upstream::playback_routes::Door::DynamicScene
+                )
                 && attempts < MAX_PLAYBACK_ATTEMPTS
                 && Instant::now() + REPROBE_MIN_BUDGET < deadline
                 && crate::upstream::budget::remaining()
