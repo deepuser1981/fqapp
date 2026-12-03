@@ -50,7 +50,9 @@ const ACTIVATE_BASES: [&str; 2] = [
 
 fn build_client(timeout: Duration) -> Result<reqwest::Client, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
+    // 必须走统一的 TLS 基线：裸 builder 会落到 rustls-platform-verifier，
+    // Android 上未初始化会 panic（见 http.rs `tls_client_builder`）。
+    crate::upstream::http::tls_client_builder()?
         .timeout(timeout)
         .build()
         .map_err(|e| format!("http client: {e}"))

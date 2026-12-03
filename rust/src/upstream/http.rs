@@ -649,6 +649,26 @@ fn build_tls_config() -> Result<rustls::ClientConfig, String> {
     Ok(config)
 }
 
+/// 自建 reqwest 客户端的统一 TLS 基线。
+///
+/// 任何绕过 [HttpTransport] 直接 `reqwest::Client::builder()` 的代码都必须用
+/// 这个函数起头。原因：reqwest 0.13 的 rustls 后端默认落到
+/// `rustls-platform-verifier`，而它在 Android 上必须先由 Java/Kotlin 侧传入
+/// JVM + Context 做初始化，否则第一次握手就 panic：
+///
+/// ```text
+/// Expect rustls-platform-verifier to be initialized
+/// ```
+///
+/// 桌面平台走系统原生验证器不需要这一步，所以同一份代码在 Windows 上完全正常、
+/// 到 Android（含车机）才炸——这正是 2026-11-28 短剧页「PanicException」的根因。
+/// 这里统一改用内置的 webpki 根证书，跨平台行为一致，也不依赖宿主初始化。
+pub(crate) fn tls_client_builder() -> Result<reqwest::ClientBuilder, String> {
+    ensure_crypto_provider();
+    let tls = build_tls_config()?;
+    Ok(reqwest::Client::builder().tls_backend_preconfigured(tls))
+}
+
 #[cfg(test)]
 mod body_cap_tests {
     use super::*;

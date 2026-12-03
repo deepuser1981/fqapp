@@ -886,11 +886,6 @@ async fn fetch_playback_model(
                 && !recovery.reprobed
                 && !route_parked
                 && !speculative
-                && matches!(
-                    route.door,
-                    crate::upstream::playback_routes::Door::V5Player
-                        | crate::upstream::playback_routes::Door::DynamicScene
-                )
                 && recovery.attempts < MAX_PLAYBACK_ATTEMPTS
                 && Instant::now() + REPROBE_MIN_BUDGET < deadline
                 && crate::upstream::budget::remaining()
@@ -3112,8 +3107,11 @@ fn streaming_client() -> Option<reqwest::Client> {
     CLIENT
         .get(|policy| {
             let _ = rustls::crypto::ring::default_provider().install_default();
+            // 统一 TLS 基线：裸 builder 在 Android 上会落到未初始化的
+            // rustls-platform-verifier 并 panic（见 http.rs `tls_client_builder`）。
+            let builder = crate::upstream::http::tls_client_builder()?;
             policy
-                .configure(reqwest::Client::builder())
+                .configure(builder)
                 .timeout(VIDEO_DOWNLOAD_TIMEOUT)
                 .build()
                 .map_err(|e| format!("build streaming client: {e}"))

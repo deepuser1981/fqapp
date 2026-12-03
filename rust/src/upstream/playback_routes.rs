@@ -108,11 +108,13 @@ impl Route {
 /// videotab`，保证任何情况下都不比原来少一条线路。绑定过登录会话时，末尾再
 /// 追加 account 门。
 pub(crate) fn routes() -> Vec<Route> {
-    use crate::upstream::playback_config;
-    // 基数：上游 1.0.207 的门阶梯（anon v5 → player → video_model×2 → videotab）
-    // 加绿果 dynamic 门。远端 playback-config 显式给出 routes 时只调整顺序/取舍，
-    // 没被列出的门仍然接在后面，保证任何情况下都不比上游少一条线路。
-    let mut base = vec![
+    // 顺序以**上游 1.0.207 自己验证过的门阶梯**为准：
+    // anon v5 → player(v5) → 绿果 dynamic → video_model×2 → videotab。
+    //
+    // 远端 playback-config 的 `routes` 只用来拿 legacy 端点与 body 参数（见
+    // video.rs / playback_config.rs），**不再参与排序**：绿果那份配置是给它的
+    // Go 客户端写的，硬套过来会把 anon-v5 挤到最后，实测会掉到更差的档位。
+    let mut all = vec![
         Route {
             door: Door::AnonymousV5,
             host_index: 0,
@@ -121,48 +123,19 @@ pub(crate) fn routes() -> Vec<Route> {
             door: Door::V5Player,
             host_index: 0,
         },
+        Route {
+            door: Door::DynamicScene,
+            host_index: 0,
+        },
     ];
-    base.push(Route {
-        door: Door::DynamicScene,
-        host_index: 0,
-    });
-    base.extend((0..VIDEO_MODEL_HOSTS.len()).map(|index| Route {
+    all.extend((0..VIDEO_MODEL_HOSTS.len()).map(|index| Route {
         door: Door::VideoModel,
         host_index: index as u8,
     }));
-    base.extend((0..VIDEO_TAB_HOSTS.len()).map(|index| Route {
+    all.extend((0..VIDEO_TAB_HOSTS.len()).map(|index| Route {
         door: Door::VideoTab,
         host_index: index as u8,
     }));
-
-    let config = playback_config::current();
-    let mut all: Vec<Route> = Vec::new();
-    if config.revision > 0 && !config.routes.is_empty() {
-        for name in &config.routes {
-            match name.as_str() {
-                playback_config::ROUTE_DYNAMIC => all.push(Route {
-                    door: Door::DynamicScene,
-                    host_index: 0,
-                }),
-                playback_config::ROUTE_LEGACY => all.push(Route {
-                    door: Door::V5Player,
-                    host_index: 0,
-                }),
-                playback_config::ROUTE_VIDEOTAB => {
-                    all.extend((0..VIDEO_TAB_HOSTS.len()).map(|index| Route {
-                        door: Door::VideoTab,
-                        host_index: index as u8,
-                    }));
-                }
-                _ => {}
-            }
-        }
-    }
-    for route in base {
-        if !all.contains(&route) {
-            all.push(route);
-        }
-    }
     // 账号态门只在线路末尾追加：登录后多一次机会，失败就落回上面的匿名门。
     if crate::upstream::account_session::current().is_some() {
         all.push(Route {

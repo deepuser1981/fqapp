@@ -90,6 +90,14 @@ class NativePlayerPlugin internal constructor(
         private const val TAG = PLAYER_LOG_TAG
         private const val POST_NOTIFICATIONS_REQUEST = 7412
 
+        /// 首帧看门狗：等待这么久还没有首帧、且已处于 READY+播放中，
+        /// 就认为默认渲染通路（ImageReader→BufferQueue）在这个环境里不通，
+        /// 自动切到 SurfaceTexture 通路。
+        private const val FIRST_FRAME_WATCHDOG_MS = 2_000L
+
+        /// 缓冲中（没进 READY 或没在播）时最多再看几轮，避免刚起播就误判。
+        private const val FIRST_FRAME_WATCHDOG_TRIES = 15
+
         @Volatile private var instance: NativePlayerPlugin? = null
         private val floatingOwners = AtomicLong(0)
         private val floatingSurfaces = AtomicLong(0)
@@ -238,7 +246,13 @@ class NativePlayerPlugin internal constructor(
         val player: ExoPlayer,
         val videoOutput: NativeVideoOutput,
         val diagnosticUrl: String? = null,
-        var positionUpdater: Runnable? = null
+        var positionUpdater: Runnable? = null,
+        /// 硬解失败要换成软解重建同一集，所以来源参数必须留住。
+        val cdnUrl: String = "",
+        val keyHex: String = "",
+        val options: PlayerBuildOptions? = null,
+        /// 每个播放器只做一次软解回退，避免来回重建。
+        var decoderFallbackTried: Boolean = false
     )
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -890,15 +904,15 @@ class NativePlayerPlugin internal constructor(
         }
     }
 
-    private fun createPlayerWithUri(playerId: Int, uri: String, options: PlayerBuildOptions, startPositionMs: Long) {
-        createPlayer(playerId, options) { player ->
+    private fun createPlayerWithUri(playerId: Int, uri: String, options: PlayerBuildOptions, startPositionMs: Long, notifyTexture: Boolean = false) {
+        createPlayer(playerId, options, null, uri, "", notifyTexture) { player ->
             player.setMediaItem(MediaItem.fromUri(uri), startPositionMs)
         }
     }
 
-    private fun createPlayerWithCrypto(playerId: Int, cdnUrl: String, keyHex: String, options: PlayerBuildOptions, startPositionMs: Long) {
+    private fun createPlayerWithCrypto(playerId: Int, cdnUrl: String, keyHex: String, options: PlayerBuildOptions, startPositionMs: Long, notifyTexture: Boolean = false) {
         cryptoStream.clearHttpStatus(cdnUrl)
-        createPlayer(playerId, options, cdnUrl) { player ->
+        createPlayer(playerId, options, cdnUrl, cdnUrl, keyHex, notifyTexture) { player ->
             val dataSourceFactory = DataSource.Factory {
                 CryptoDataSource(cdnUrl, keyHex, cryptoStream)
             }
@@ -910,7 +924,15 @@ class NativePlayerPlugin internal constructor(
         }
     }
 
-    private fun createPlayer(playerId: Int, options: PlayerBuildOptions, diagnosticUrl: String? = null, configure: (ExoPlayer) -> Unit) {
+    private fun createPlayer(
+        playerId: Int,
+        options: PlayerBuildOptions,
+        diagnosticUrl: String? = null,
+        cdnUrl: String = "",
+        keyHex: String = "",
+        notifyTexture: Boolean = false,
+        configure: (ExoPlayer) -> Unit
+    ) {
         if (!attachedToEngine || !pendingPlayerIds.remove(playerId)) return
         var producer: TextureRegistry.SurfaceProducer? = null
         var player: ExoPlayer? = null
@@ -924,12 +946,23 @@ class NativePlayerPlugin internal constructor(
             producer = textureRegistry.createSurfaceProducer()
             player = playerFactory(flutterBinding.applicationContext, options)
             output = NativeVideoOutput(player, producer)
-            players[playerId] = PlayerInstance(playerId, player, output, diagnosticUrl)
+            players[playerId] = PlayerInstance(
+                id = playerId,
+                player = player,
+                videoOutput = output,
+                diagnosticUrl = diagnosticUrl,
+                cdnUrl = cdnUrl,
+                keyHex = keyHex,
+                options = options,
+            )
             output.attach()
             setupPlayerListener(playerId, player, diagnosticUrl)
             configure(player)
             player.prepare()
             sendEvent(playerId, "created", output.textureId)
+            // 硬解重建成软解时 playerId 不变，纹理 id 变了：Dart 侧只认
+            // `textureChanged` 会通知 UI 重建 Texture 控件。
+            if (notifyTexture) sendEvent(playerId, "textureChanged", output.textureId)
         } catch (_: Throwable) {
             players.remove(playerId)
             if (output != null) {
@@ -981,6 +1014,35 @@ class NativePlayerPlugin internal constructor(
                 }
             }
         })
+
+        // 首帧看门狗：有些运行环境里 ImageReader → BufferQueue 这条渲染通路
+        // 建不起来（实测鸿蒙 anco 兼容层：GraphicBroker 一直报
+        // `surfaceNode nullptr`、Bufferqueue 报 `ReadFileDescriptor failed`），
+        // 表现就是解码器已初始化、播放状态 READY、时间在走，但画面永远不上来。
+        // 车机这类非标准 Android 环境同样可能踩到。这里在「已 READY 且在播、
+        // 却迟迟没有首帧」时自动切到 Flutter 的 SurfaceTexture 通路
+        // （软解机型本来就走这条），不需要用户去设置里手动改。
+        var watchdogChecks = 0
+        val firstFrameWatchdog = object : Runnable {
+            override fun run() {
+                if (firstFrameSent) return
+                if (players[playerId]?.player !== player) return
+                if (player.playbackState != Player.STATE_READY || !player.isPlaying) {
+                    // 还在缓冲/暂停：不是渲染通路的问题，再看一轮。
+                    if (watchdogChecks++ < FIRST_FRAME_WATCHDOG_TRIES) {
+                        handler.postDelayed(this, FIRST_FRAME_WATCHDOG_MS)
+                    }
+                    return
+                }
+                Log.w(
+                    TAG,
+                    "no first frame after ${FIRST_FRAME_WATCHDOG_MS}ms while playing; " +
+                        "swapping player $playerId to SurfaceTexture"
+                )
+                maybeSwapToSurfaceTexture(playerId)
+            }
+        }
+        handler.postDelayed(firstFrameWatchdog, FIRST_FRAME_WATCHDOG_MS)
 
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -1053,8 +1115,9 @@ class NativePlayerPlugin internal constructor(
                     sendEvent(playerId, "firstFrame", true)
                 }
             }
-
             override fun onPlayerError(error: PlaybackException) {
+                // 编码器类错误先尝试自动换软解重建（见 retryWithSoftwareDecoder）。
+                if (retryWithSoftwareDecoder(playerId, error)) return
                 // "Source error" alone loses the difference between a network
                 // timeout, an expired URL and a server response. Keep the
                 // stable codes for Flutter's user-facing explanation.
@@ -1325,8 +1388,56 @@ class NativePlayerPlugin internal constructor(
         } catch (_: Throwable) { }
     }
 
-    private fun disposePlayer(id: Int) {
-        floatingAllocation?.let { allocation ->
+    /**
+     * 硬解失败时自动换成软解重建一次。
+     *
+     * 为什么需要：`setEnableDecoderFallback(true)` 只覆盖「解码器初始化抛错后
+     * 换下一个候选」，而实测环境里（HarmonyOS anco 兼容层；车机这类非标 Android
+     * 也可能）厂商硬解代理会先报 4001/4002/4004，或初始化成功却在首帧前失败，
+     * 整集直接中断。用户手动把「视频解码器」切成软解就能正常播，所以这里把它
+     * 自动化：同一个 playerId 重建播放器，Dart 侧不用重建对象，只换纹理。
+     *
+     * 每个播放器只回退一次；已经是软解的不再回退，避免死循环。
+     */
+    private fun retryWithSoftwareDecoder(playerId: Int, error: PlaybackException): Boolean {
+        val instance = players[playerId] ?: return false
+        if (instance.decoderFallbackTried) return false
+        val options = instance.options ?: return false
+        if (options.decoder == VideoDecoderPreference.SOFTWARE) return false
+        // Media3 PlaybackException：4001 解码器初始化失败 / 4002 查询失败 /
+        // 4003 格式超能力 / 4004 解码失败 / 4005 解码格式不支持。
+        if (error.errorCode !in 4001..4005) return false
+        if (instance.cdnUrl.isEmpty()) return false
+
+        instance.decoderFallbackTried = true
+        val resumeMs = instance.player.currentPosition.coerceAtLeast(0L)
+        val cdnUrl = instance.cdnUrl
+        val keyHex = instance.keyHex
+        Log.w(
+            TAG,
+            "decoder error ${error.errorCode} on player $playerId; " +
+                "retrying with software decoder at ${resumeMs}ms"
+        )
+        // disposePlayer 会经由 videoOutput.release() 释放旧解码器。
+        disposePlayer(playerId)
+        sendEvent(playerId, "decoderFallback", true)
+        pendingPlayerIds.add(playerId)
+        val retryOptions = options.copy(decoder = VideoDecoderPreference.SOFTWARE)
+        handler.post {
+            if (keyHex.isEmpty()) {
+                createPlayerWithUri(
+                    playerId, cdnUrl, retryOptions, resumeMs, notifyTexture = true
+                )
+            } else {
+                createPlayerWithCrypto(
+                    playerId, cdnUrl, keyHex, retryOptions, resumeMs, notifyTexture = true
+                )
+            }
+        }
+        return true
+    }
+
+    private fun disposePlayer(id: Int) {        floatingAllocation?.let { allocation ->
             if (allocation.player?.id == id) {
                 allocation.player = null
                 allocation.attachedPlayer = null

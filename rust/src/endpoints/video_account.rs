@@ -183,7 +183,14 @@ pub(crate) async fn fetch_account_playback(
         let budget = deadline.saturating_duration_since(Instant::now());
         let timeout = ACCOUNT_HOST_TIMEOUT.min(budget.max(Duration::from_millis(200)));
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = match reqwest::Client::builder().timeout(timeout).build() {
+        let built = crate::upstream::http::tls_client_builder()
+            .and_then(|builder| {
+                builder
+                    .timeout(timeout)
+                    .build()
+                    .map_err(|e| format!("build account client: {e}"))
+            });
+        let client = match built {
             Ok(client) => client,
             Err(e) => {
                 last = format!("账号取流 http client: {e}");

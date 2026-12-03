@@ -258,27 +258,6 @@ impl PlaybackConfig {
             1024
         }
     }
-
-    /// 生效的取流线路顺序。
-    ///
-    /// 与绿果一致：远端 `routes` 决定顺序，`single` 不进调度链；未知项被丢弃。
-    /// 全部不可用时返回内置兜底 `dynamic → legacy → videotab`。
-    pub(crate) fn effective_routes(&self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        for route in &self.routes {
-            match route.as_str() {
-                ROUTE_DYNAMIC => out.push(ROUTE_DYNAMIC),
-                ROUTE_LEGACY => out.push(ROUTE_LEGACY),
-                ROUTE_VIDEOTAB => out.push(ROUTE_VIDEOTAB),
-                // single 不在 loadPlay 的同一条调度链上（绿果同理）。
-                _ => {}
-            }
-        }
-        if out.is_empty() {
-            out = vec![ROUTE_DYNAMIC, ROUTE_LEGACY, ROUTE_VIDEOTAB];
-        }
-        out
-    }
 }
 
 /// 进程级配置管理器。core 初始化时 install 一次，取流路径全局读取。
@@ -417,7 +396,9 @@ fn atomic_write(path: &Path, data: &[u8]) -> bool {
 
 async fn fetch_config() -> Option<Vec<u8>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::builder()
+    // 统一 TLS 基线，避免 Android 上 platform-verifier 未初始化 panic。
+    let client = crate::upstream::http::tls_client_builder()
+        .ok()?
         .timeout(FETCH_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()

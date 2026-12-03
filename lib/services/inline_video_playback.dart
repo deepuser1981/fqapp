@@ -2,7 +2,7 @@
 // 见 .agents/notes/implemented/feature/2026-09-20-inline-drama-playback.md
 
 import 'dart:async';
-import 'dart:io' show File;
+import 'dart:io' show File, Platform;
 import 'dart:ui' show Size;
 
 import 'package:flutter/foundation.dart';
@@ -251,6 +251,35 @@ class InlineVideoPlayback {
   }) async {
     final loader = contentLoader;
     if (loader != null) return loader(itemId, _tab);
+    // 安卓：照搬桌面那条已经验证可用的通路——先让核心把这一集取回并落盘到
+    // `/src/<id>.mp4`（核心按 Range 边读边解密），再把 loopback 地址交给原生
+    // 播放器，key 清空（文件已是明文）。安卓原来的做法是「CDN 直链 +
+    // ExoPlayer 自解密」，这条流式链在本机所有短剧上失败；桌面之所以一直正常，
+    // 就是因为它没有走这条链。
+    if (Platform.isAndroid) {
+      try {
+        final raw = await ApiClient.instance.content(
+          itemId,
+          tab: _tab,
+          purpose: prefetch
+              ? PlaybackPurpose.prefetch
+              : PlaybackPurpose.foreground,
+        );
+        final local = _localFileResponse(raw);
+        if ((local['video_url'] as String).isNotEmpty) return local;
+        AppLog.w('player', 'local playback：核心未返回本地地址，回退流式');
+      } catch (error) {
+        // 落盘这条路自己失败（取流报错/超时/条目被编码门拒绝）时，不能让
+        // 播放直接死在这里：退回旧行为，让错误以原来的形态浮出来，
+        // 新版至少不比旧版差。
+        AppLog.w(
+          'player',
+          'local playback 失败，回退流式：${error.runtimeType} '
+                  '${error is ApiException ? error.message : ''}'
+              .trim(),
+        );
+      }
+    }
     return ApiClient.instance.content(
       itemId,
       tab: _tab,
@@ -259,6 +288,25 @@ class InlineVideoPlayback {
       transcode: await Bytevc2TranscodeService.instance.available(),
       purpose: prefetch ? PlaybackPurpose.prefetch : PlaybackPurpose.foreground,
     );
+  }
+
+  /// 把核心「已落盘到 /src」的响应改写成 `EpisodeSource.fromResponse` 认的形状。
+  ///
+  /// 两个关键点：
+  /// * `video_url` 是根相对路径（`/src/xxx.mp4`），必须经 `absoluteUrl` 补上
+  ///   loopback 主机与本次启动的 capability，原生播放器才取得到；
+  /// * `key_hex` 必须清空。这个文件由核心解密后提供，再让播放器解一次密
+  ///   只会失败（这正是安卓原来黑屏的直接原因之一）。
+  Map<String, dynamic> _localFileResponse(Map<String, dynamic> raw) {
+    final url = (raw['video_url'] ?? '').toString().trim();
+    return <String, dynamic>{
+      'video_url': ApiClient.instance.absoluteUrl(url),
+      'codec': '${raw['codec'] ?? ''}',
+      'key_hex': '',
+      'variants': const <dynamic>[],
+      'vertical': raw['vertical'],
+      'video_id': raw['video_id'],
+    };
   }
 
   /// The series directory, cached once per page session. A single-episode
