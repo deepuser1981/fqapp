@@ -9,6 +9,13 @@ use crate::crypto::aes_cbc_encrypt;
 use crate::sign::protobuf::ProtoBuf;
 use crate::sign::simon::simon_enc;
 use crate::sign::sm3::sm3_hash;
+use md5::{Digest as _, Md5 as PlaybackMd5};
+
+fn md5_bytes(data: &[u8]) -> [u8; 16] {
+    let mut h = PlaybackMd5::new();
+    h.update(data);
+    h.finalize().into()
+}
 
 const ARGUS_SIGN_KEY_HEX: &str = "fc78e0a9657a0c748ce51559903ccf03510e51d3cff232d71343e88a321c5304";
 const ARGUS_AES_KEY_HEX: &str = "d31e3718288a1027baab59f146a09a9c";
@@ -245,5 +252,239 @@ pub fn argus_get_sign(p: &ArgusParams) -> String {
         argus_encrypt_551(&bean)
     } else {
         argus_encrypt(&bean)
+    }
+}
+
+// ===========================================================================
+// 绿果 core-v1.4.1 对齐：真实 X-Argus / X-Ladon 播放签名头
+// 移植自 lvguo-core core-v1.4.1 `core/src/sign/argus.rs`
+// （commits 59c02cc / 98e13a6 / 870e8f7）。旧的 `argus_get_sign`（Manager 通用
+// 路径）保留不动，下面这些函数专供播放族 V5 / V3 信封使用。
+// ===========================================================================
+
+const PLAYBACK_LICENSE_ID: &str = "1611921764";
+
+fn pb_uvarint(buf: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+            buf.push(b);
+        } else {
+            buf.push(b);
+            break;
+        }
+    }
+}
+
+fn pb_varint(buf: &mut Vec<u8>, field: u32, val: u32) {
+    pb_uvarint(buf, (field as u64) << 3);
+    pb_uvarint(buf, val as u64);
+}
+
+fn pb_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+    pb_uvarint(buf, ((field as u64) << 3) | 2);
+    pb_uvarint(buf, data.len() as u64);
+    buf.extend_from_slice(data);
+}
+
+fn playback_pkcs7_pad(data: &[u8]) -> Vec<u8> {
+    let n = 16 - (data.len() % 16);
+    let mut out = Vec::with_capacity(data.len() + n);
+    out.extend_from_slice(data);
+    out.resize(data.len() + n, n as u8);
+    out
+}
+
+fn playback_simon_keys() -> [u64; 72] {
+    let raw = hex::decode(ARGUS_SIGN_KEY_HEX).expect("argus sign key");
+    let mut keys = [0u64; 72];
+    for i in 0..4 {
+        keys[i] = u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    super::simon::simon_key_expansion(&mut keys);
+    keys
+}
+
+fn playback_simon_encrypt(block: &mut [u8], keys: &[u64; 72]) {
+    let mut a = u64::from_le_bytes(block[0..8].try_into().unwrap());
+    let mut b = u64::from_le_bytes(block[8..16].try_into().unwrap());
+    for &k in keys {
+        let na = b;
+        let nb = a ^ (b.rotate_left(1) & b.rotate_left(8)) ^ b.rotate_left(2) ^ k;
+        a = na;
+        b = nb;
+    }
+    block[0..8].copy_from_slice(&a.to_le_bytes());
+    block[8..16].copy_from_slice(&b.to_le_bytes());
+}
+
+/// 生成真实的 `X-Argus` 请求头（Simon-128/256 + AES-128-CBC 协议信封）。
+/// `encoded_query` 为 URL 上的 query 串；`values` 为有序 (k,v) 参数；`body` 是线上
+/// 实际发送的字节（gzip 后的 body 或原文，取决于调用方）；`ts` 为秒级时间戳。
+pub fn playback_argus(
+    encoded_query: &str,
+    values: &[(String, String)],
+    body: Option<&[u8]>,
+    ts: u32,
+    nonce: u32,
+) -> Result<String, String> {
+    let get = |name: &str| -> String {
+        values
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let aid = {
+        let a = get("aid");
+        if a.is_empty() { "1967".to_string() } else { a }
+    };
+    let mut p = Vec::with_capacity(256);
+    pb_varint(&mut p, 1, 1077940818);
+    pb_varint(&mut p, 2, 2);
+    pb_varint(&mut p, 3, nonce);
+    pb_bytes(&mut p, 4, aid.as_bytes());
+    pb_bytes(&mut p, 5, get("device_id").as_bytes());
+    pb_bytes(&mut p, 6, PLAYBACK_LICENSE_ID.as_bytes());
+    pb_bytes(&mut p, 7, get("version_name").as_bytes());
+    pb_bytes(&mut p, 8, b"v04.04.05-ov-android");
+    pb_varint(&mut p, 9, 134744640);
+    pb_bytes(&mut p, 10, &[0u8; 8]);
+    pb_varint(&mut p, 11, 0);
+    pb_varint(&mut p, 12, ts.wrapping_shl(1));
+
+    let body_md5 = match body {
+        Some(b) if !b.is_empty() => md5_bytes(b),
+        _ => [0u8; 16],
+    };
+    let body_hash = sm3_hash(&body_md5);
+    let query_hash = if encoded_query.is_empty() {
+        sm3_hash(&[0u8; 16])
+    } else {
+        sm3_hash(encoded_query.as_bytes())
+    };
+    pb_bytes(&mut p, 13, &body_hash[..6]);
+    pb_bytes(&mut p, 14, &query_hash[..6]);
+
+    let mut counters = Vec::with_capacity(32);
+    pb_varint(&mut counters, 1, 1);
+    pb_varint(&mut counters, 2, 1);
+    pb_varint(&mut counters, 3, 1);
+    pb_varint(&mut counters, 7, 0xc792_eccc_u32);
+    pb_bytes(&mut p, 15, &counters);
+    pb_bytes(&mut p, 16, get("iid").as_bytes());
+    pb_bytes(&mut p, 20, b"none");
+    pb_varint(&mut p, 21, 738);
+
+    let device_type = {
+        let dt = get("device_type");
+        if dt.is_empty() { "PGT-AN10".to_string() } else { dt }
+    };
+    let mut device = Vec::with_capacity(32);
+    pb_bytes(&mut device, 1, device_type.as_bytes());
+    pb_varint(&mut device, 2, 8196);
+    pb_varint(&mut device, 4, 0x80e0_d800);
+    pb_bytes(&mut p, 23, &device);
+    pb_varint(&mut p, 25, 2);
+
+    let mut plain = playback_pkcs7_pad(&p);
+    let keys = playback_simon_keys();
+    for at in (0..plain.len()).step_by(16) {
+        playback_simon_encrypt(&mut plain[at..at + 16], &keys);
+    }
+
+    let mask = [0xf2u8, 0xf7, 0xfc, 0xff, 0xf2, 0xf7, 0xfc, 0xff];
+    let tail = [0xeau8, 0xfb, 0x2c, 0xfe, 0x85, 0x68, 0x51, 0x91, 0x54];
+    let mut frame = Vec::with_capacity(mask.len() + plain.len() + tail.len() + 2);
+    frame.extend_from_slice(&mask);
+    frame.extend_from_slice(&plain);
+    frame.extend_from_slice(&tail);
+    for i in mask.len()..frame.len() {
+        frame[i] ^= mask[i % mask.len()];
+    }
+    frame.reverse();
+    frame.extend_from_slice(&[0x61, 0x6f]);
+    let mut padded = playback_pkcs7_pad(&frame);
+
+    let aes_key = hex::decode(ARGUS_AES_KEY_HEX).map_err(|e| e.to_string())?;
+    let aes_iv = hex::decode(ARGUS_AES_IV_HEX).map_err(|e| e.to_string())?;
+    let enc = crate::crypto::aes_cbc_encrypt(&padded, &aes_key, &aes_iv);
+    padded.clear();
+    let mut out = Vec::with_capacity(2 + enc.len());
+    out.push(0xf2);
+    out.push(0x81);
+    out.extend_from_slice(&enc);
+    Ok(base64::engine::general_purpose::STANDARD.encode(&out))
+}
+
+/// 生成真实的 `X-Ladon` 请求头（Speck-128/256 34 轮变体）。
+pub fn playback_ladon(ts: u32, aid: &str, nonce: u32) -> String {
+    let seed = nonce.to_le_bytes();
+    let mut inp = Vec::with_capacity(4 + aid.len());
+    inp.extend_from_slice(&seed);
+    inp.extend_from_slice(aid.as_bytes());
+    let hex_key = hex::encode(md5_bytes(&inp)).into_bytes();
+
+    let mut keys = [0u64; 34];
+    let mut k = u64::from_le_bytes(hex_key[0..8].try_into().unwrap());
+    let mut p0 = u64::from_le_bytes(hex_key[8..16].try_into().unwrap());
+    let mut p1 = u64::from_le_bytes(hex_key[16..24].try_into().unwrap());
+    let mut p2 = u64::from_le_bytes(hex_key[24..32].try_into().unwrap());
+    for (i, slot) in keys.iter_mut().enumerate() {
+        *slot = k;
+        let x = p0.rotate_right(8).wrapping_add(k) ^ (i as u64);
+        p0 = p1;
+        p1 = p2;
+        p2 = x;
+        k = x ^ k.rotate_left(3);
+    }
+
+    let mut plain = playback_pkcs7_pad(format!("{ts}-{PLAYBACK_LICENSE_ID}-{aid}").as_bytes());
+    for at in (0..plain.len()).step_by(16) {
+        let mut a = u64::from_le_bytes(plain[at..at + 8].try_into().unwrap());
+        let mut b = u64::from_le_bytes(plain[at + 8..at + 16].try_into().unwrap());
+        for &key in &keys {
+            b = key ^ a.wrapping_add(b.rotate_right(8));
+            a = b ^ a.rotate_left(3);
+        }
+        plain[at..at + 8].copy_from_slice(&a.to_le_bytes());
+        plain[at + 8..at + 16].copy_from_slice(&b.to_le_bytes());
+    }
+
+    let mut out = Vec::with_capacity(4 + plain.len());
+    out.extend_from_slice(&seed);
+    out.extend_from_slice(&plain);
+    base64::engine::general_purpose::STANDARD.encode(&out)
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+
+    #[test]
+    fn playback_argus_has_expected_envelope() {
+        let vals = vec![
+            ("aid".to_string(), "8662".to_string()),
+            ("device_id".to_string(), "3814621419673578".to_string()),
+            ("iid".to_string(), "3814621419677674".to_string()),
+            ("version_name".to_string(), "7.4.3.32".to_string()),
+        ];
+        let a1 = playback_argus("aid=8662&device_id=3814621419673578", &vals, Some(b"{}"), 1700000000, 0x11223344).unwrap();
+        let a2 = playback_argus("aid=8662&device_id=3814621419673578", &vals, Some(b"{}"), 1700000000, 0x11223344).unwrap();
+        assert_eq!(a1, a2);
+        let raw = base64::engine::general_purpose::STANDARD.decode(&a1).unwrap();
+        assert_eq!(&raw[..2], &[0xf2, 0x81]);
+        assert!((raw.len() - 2) % 16 == 0);
+        assert!(raw.len() > 34);
+    }
+
+    #[test]
+    fn playback_ladon_has_expected_envelope() {
+        let l = playback_ladon(1700000000, "8662", 0x12345678);
+        let raw = base64::engine::general_purpose::STANDARD.decode(&l).unwrap();
+        assert_eq!(&raw[..4], &0x12345678u32.to_le_bytes());
+        assert_eq!(raw.len(), 4 + 32);
     }
 }

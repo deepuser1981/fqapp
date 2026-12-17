@@ -37,7 +37,7 @@ pub(crate) const VIDEO_MODEL_HOSTS: [&str; 2] = [
 ///
 /// The `hl`/`lf` hosts were dropped: on-device sampling showed every host
 /// answering `HTTP 200` with zero bytes, so the extra hosts only added latency.
-pub(crate) const VIDEO_TAB_HOSTS: [&str; 1] = ["https://api5-normal-sinfonlineb.fqnovel.com"];
+pub(crate) const VIDEO_TAB_HOSTS: [&str; 1] = ["https://api5-normal-sinfonlinea.fqnovel.com"];
 
 /// Which upstream door a route addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,6 +53,9 @@ pub(crate) enum Door {
     /// `GET /reading/bookapi/video_tab/multi_video_model/v1/` signed with the
     /// regular request signer; the official app keeps this path.
     VideoTab,
+    /// 绿果 core-v1.4.1 `single` 门：`POST /novel/player/video_model/v1/`，
+    /// 单集 payload（device_level 1 / video_platform 3）。
+    Single,
     /// 绿果式 dr_scene 动态门：`POST /novel/player/multi_video_model/{dr_scene}/v1/`。
     /// dr_scene 来自远端 playback-config + settings（默认 `default`），与固定
     /// `player/v1` 门并存：上游按路径/设备分流时，此门可能仍然放行。
@@ -74,7 +77,7 @@ pub(crate) struct Route {
 impl Route {
     pub fn host(self) -> &'static str {
         match self.door {
-            Door::AnonymousV5 | Door::V5Player | Door::DynamicScene | Door::Account => V5_PLAYER_HOST,
+            Door::AnonymousV5 | Door::V5Player | Door::DynamicScene | Door::Single | Door::Account => V5_PLAYER_HOST,
             Door::VideoModel => VIDEO_MODEL_HOSTS
                 .get(self.host_index as usize)
                 .copied()
@@ -95,6 +98,7 @@ impl Route {
             Door::VideoModel => "model-a",
             Door::VideoTab => "tab-b",
             Door::DynamicScene => "dynamic",
+            Door::Single => "single",
             Door::Account => "account",
         }
     }
@@ -108,12 +112,10 @@ impl Route {
 /// videotab`，保证任何情况下都不比原来少一条线路。绑定过登录会话时，末尾再
 /// 追加 account 门。
 pub(crate) fn routes() -> Vec<Route> {
-    // 顺序以**上游 1.0.207 自己验证过的门阶梯**为准：
-    // anon v5 → player(v5) → 绿果 dynamic → video_model×2 → videotab。
-    //
-    // 远端 playback-config 的 `routes` 只用来拿 legacy 端点与 body 参数（见
-    // video.rs / playback_config.rs），**不再参与排序**：绿果那份配置是给它的
-    // Go 客户端写的，硬套过来会把 anon-v5 挤到最后，实测会掉到更差的档位。
+    // 绿果 core-v1.4.1 默认门阶梯：videotab → single → dynamic → legacy
+    // （config.rs default_playback_config）。我们在前面保留上游 1.0.207 的
+    // anon v5 / player 两个已实测有效的门，后面按 core-v1.4.1 的次序补齐：
+    //   anon v5 → v5 player → videotab(新端点) → single(新) → dynamic → video_model×2 → legacy
     let mut all = vec![
         Route {
             door: Door::AnonymousV5,
@@ -124,16 +126,20 @@ pub(crate) fn routes() -> Vec<Route> {
             host_index: 0,
         },
         Route {
+            door: Door::VideoTab,
+            host_index: 0,
+        },
+        Route {
+            door: Door::Single,
+            host_index: 0,
+        },
+        Route {
             door: Door::DynamicScene,
             host_index: 0,
         },
     ];
     all.extend((0..VIDEO_MODEL_HOSTS.len()).map(|index| Route {
         door: Door::VideoModel,
-        host_index: index as u8,
-    }));
-    all.extend((0..VIDEO_TAB_HOSTS.len()).map(|index| Route {
-        door: Door::VideoTab,
         host_index: index as u8,
     }));
     // 账号态门只在线路末尾追加：登录后多一次机会，失败就落回上面的匿名门。
@@ -446,14 +452,14 @@ mod tests {
 
     #[test]
     fn route_tags_stay_short_and_address_free() {
-        // 基数顺序 = 上游 1.0.207 门阶梯 + 绿果 dynamic 门：
-        // anon v5 → player → dynamic → video_model(a,c) → videotab。
+        // 基数顺序 = 上游 1.0.207 已实测门 + 绿果 core-v1.4.1 门阶梯：
+        // anon v5 → player → videotab(新端点) → single(新) → dynamic → video_model(a,c)。
         let tags: Vec<&str> = routes().iter().map(|route| route.tag()).collect();
         assert_eq!(
             tags,
-            vec!["anon", "v5", "dynamic", "model-a", "model-c", "tab-b"]
+            vec!["anon", "v5", "tab-b", "single", "dynamic", "model-a", "model-c"]
         );
-        assert_ne!(routes()[3].host(), routes()[4].host());
+        assert_ne!(routes()[5].host(), routes()[6].host());
         assert!(tags.iter().all(|tag| !tag.contains("fqnovel")));
         assert!(routes()
             .iter()

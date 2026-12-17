@@ -13,8 +13,8 @@ use base64::Engine;
 use md5::{Digest, Md5};
 use rand::Rng;
 
-pub const APP_UA: &str = "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)";
-pub const VIDEO_UA: &str = "com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
+pub const APP_UA: &str = "com.phoenix.read/74332 (Linux; U; Android 14; zh_CN; PGT-AN10; Build/HONORPGT-AN10)";
+pub const VIDEO_UA: &str = "com.phoenix.read/74332 (Linux; U; Android 14; zh_CN; PGT-AN10; Build/HONORPGT-AN10; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)";
 
 pub const HASH_TABLE: [u32; 64] = [
     0xEBB64FAF, 0x07AADCC2, 0xCF3187BF, 0xE01138FF, 0x6D0BFCFF, 0x5A30A3BE,
@@ -260,6 +260,61 @@ pub fn hash_f13(query: &[u8], body: &[u8], ts: u32) -> Result<Vec<u8>, String> {
 }
 
 pub fn gorgon(query: &str, body: Option<&[u8]>, ts: u32, rnd: u32) -> String {
+    gorgon_with_flags(query, body, ts, rnd, [0x40, 1], 67503104)
+}
+
+/// 绿果 core-v1.4.1 `helios_v5`（v5.rs）：与旧版 helios 使用同一组常量，
+/// 唯一差别是时间串里写的是 646637794（V5 播放用）而不是 1588093228（V3）。
+/// 旧 `helios` 保持不动，`sign_v3` 继续用它；V5 取流路径用这个。
+pub fn helios_v5(ts: u32, rnd: u32) -> String {
+    let mut seed_in = Vec::with_capacity(8);
+    seed_in.extend_from_slice(&le32(rnd));
+    seed_in.extend_from_slice(b"8662");
+    let ascii_hex = hex::encode(md5_bytes(&seed_in)).into_bytes();
+    let mut words = Vec::with_capacity(40);
+    for i in 0..4 {
+        words.push(u64::from_le_bytes(ascii_hex[i * 8..i * 8 + 8].try_into().unwrap()));
+    }
+    let mut table = vec![words[0]];
+    let mut b0 = words[0];
+    let mut b8 = words[1];
+    for (idx, i) in (2usize..).zip(0..34) {
+        let mut x8 = b8.rotate_right(8).wrapping_add(b0);
+        x8 ^= i as u64;
+        words.push(x8);
+        x8 ^= b0.rotate_right(61);
+        table.push(x8);
+        b0 = x8;
+        b8 = words[idx];
+    }
+    let text = format!("{ts}-646637794-8662").into_bytes();
+    let padding = 16 - (text.len() % 16);
+    let mut data = text;
+    data.resize(data.len() + padding, padding as u8);
+    let mut out = le32(rnd).to_vec();
+    for chunk in data.as_chunks::<16>().0 {
+        let mut a = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let mut b = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        for &t in &table[..34] {
+            b = t ^ a.wrapping_add(b.rotate_right(8));
+            a = b ^ a.rotate_right(61);
+        }
+        out.extend_from_slice(&a.to_le_bytes());
+        out.extend_from_slice(&b.to_le_bytes());
+    }
+    b64_encode(&out)
+}
+
+/// 绿果 core-v1.4.1 `gorgon_with_flags`：V3 播放签名用 flags `[0, 0]`，
+/// 清掉风险位 0x40 / 0x01（见上游 `98e13a6` / `870e8f7`）。
+pub fn gorgon_with_flags(
+    query: &str,
+    body: Option<&[u8]>,
+    ts: u32,
+    rnd: u32,
+    flags: [u8; 2],
+    sdk_code: u32,
+) -> String {
     let b4 = match body {
         Some(b) => md5_bytes(b)[..4].to_vec(),
         None => vec![0u8; 4],
@@ -268,17 +323,17 @@ pub fn gorgon(query: &str, body: Option<&[u8]>, ts: u32, rnd: u32) -> String {
     inp.extend_from_slice(&md5_bytes(query.as_bytes())[..4]);
     inp.extend_from_slice(&b4);
     inp.extend_from_slice(&[0u8; 4]);
-    inp.extend_from_slice(&le32(67503104));
+    inp.extend_from_slice(&le32(sdk_code));
     inp.extend_from_slice(&be32(ts));
 
     let key = [
         0x4Ausize,
-        0x40,
+        flags[0] as usize,
         0x16,
         ((rnd >> 8) & 255) as usize,
         0x47,
         0x6C,
-        1,
+        flags[1] as usize,
         (rnd & 255) as usize,
     ];
     let mut s = [0usize; 256];
@@ -310,7 +365,12 @@ pub fn gorgon(query: &str, body: Option<&[u8]>, ts: u32, rnd: u32) -> String {
         out[i] = (!((((nxt ^ value) as u8).reverse_bits() as usize) ^ 20)) & 255;
     }
     let mut res = String::from("8404");
-    res.push_str(&hex::encode([(rnd & 255) as u8, ((rnd >> 8) & 255) as u8, 0x40, 1]));
+    res.push_str(&hex::encode([
+        (rnd & 255) as u8,
+        ((rnd >> 8) & 255) as u8,
+        flags[0],
+        flags[1],
+    ]));
     for x in out {
         res.push_str(&hex::encode([x as u8]));
     }
@@ -707,7 +767,20 @@ pub fn sm3(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn device_proto(device_id: &str) -> Vec<u8> {
+fn device_proto(device_id: &str, values: &[(String, String)]) -> Vec<u8> {
+    let pick = |key: &str, fallback: &str| -> String {
+        values
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let device_type = pick("device_type", "25053RT47C");
+    let device_brand = pick("device_brand", "Redmi");
+    let manufacturer = pick("device_manufacturer", "Xiaomi");
+    let os_version = pick("os_version", "16");
+    let os_api = pick("os_api", "36").parse::<i64>().unwrap_or(36);
     let mut p = ProtoBuf::new();
     p.sint(1, 1)
         .sint(2, 2)
@@ -729,21 +802,21 @@ fn device_proto(device_id: &str) -> Vec<u8> {
         .flt(19, 3.467449188232422)
         .flt(20, 255.1754913330078)
         .flt(21, 42.17544174194336)
-        .str(22, "16")
+        .str(22, &os_version)
         .sint(23, 41)
-        .sint(24, 36)
+        .sint(24, os_api)
         .sint(25, 1728388016635)
         .sint(26, 1728388016635)
         .sint(27, 1728388016635)
         .sint(28, 1728388016637)
         .sint(29, -1)
-        .str(30, "25053RT47C")
-        .str(31, "Redmi")
-        .str(32, "25053RT47C")
-        .str(33, "25053RT47C")
-        .str(34, "Xiaomi")
-        .str(35, "Redmi")
-        .str(36, "Redmi")
+        .str(30, &device_type)
+        .str(31, &device_brand)
+        .str(32, &device_type)
+        .str(33, &device_type)
+        .str(34, &manufacturer)
+        .str(35, &device_brand)
+        .str(36, &device_brand)
         .sint(38, 31);
     p.into_bytes()
 }
@@ -762,6 +835,7 @@ fn medusa(
     body: Option<&[u8]>,
     ts: u32,
     device_id: &str,
+    values: &[(String, String)],
     version: &str,
     clock_ms: i64,
     random: &mut dyn FnMut() -> f64,
@@ -795,7 +869,7 @@ fn medusa(
         .sint(5, 7)
         .str(6, "v04.06.04.03-bugfix")
         .sint(7, env_pid)
-        .bytes(12, &device_proto(device_id))
+        .bytes(12, &device_proto(device_id, values))
         .bytes(13, &sub13_b)
         .str(14, version);
     let env_b = env.into_bytes();
@@ -816,7 +890,7 @@ fn medusa(
         .str(7, version)
         .str(8, "v04.06.04-ml-android")
         .sint(9, 67503104)
-        .bytes(10, &unhex("4001000000000000"))
+        .bytes(10, &[0u8; 8])
         .sint(12, ts as i64)
         .bytes(13, &query_body_ts)
         .bytes(14, &query_sm3[..6])
@@ -844,7 +918,7 @@ fn medusa(
     let seed = le32(!((((d1 << 11) | (r >> 24)) ^ (d1 >> 5)) ^ d1));
 
     let mut transformed = Vec::with_capacity(8 + message.len());
-    transformed.extend_from_slice(&unhex("4001000000000000"));
+    transformed.extend_from_slice(&[0u8; 8]);
     transformed.extend_from_slice(&xmxor(&message, &h));
     transformed.reverse();
     for i in 0..transformed.len() {
@@ -903,7 +977,15 @@ pub fn sign_v3(
         }
         let u = format!("{base}?{query}");
         let rnd = (random() * 65536.0) as u32;
-        let med = medusa(&u, body, ts, device_id, version, now_ms, random)?;
+        let med = medusa(&u, body, ts, device_id, &merged, version, now_ms, random)?;
+        let aid = {
+            let a = get_param(&merged, "aid");
+            if a.is_empty() { "8662".to_string() } else { a.to_string() }
+        };
+        let argus_nonce = ((random() * 4294967295.0) as u32) | 1;
+        let ladon_nonce = ((random() * 4294967295.0) as u32) | 1;
+        let real_argus = crate::sign::argus::playback_argus(&query, &merged, body, ts, argus_nonce)?;
+        let real_ladon = crate::sign::argus::playback_ladon(ts, &aid, ladon_nonce);
         let ua = if body.is_some() { VIDEO_UA } else { APP_UA };
         let mut hd = vec![
             ("User-Agent".into(), ua.into()),
@@ -914,9 +996,9 @@ pub fn sign_v3(
             ("passport-sdk-version".into(), "50561".into()),
             ("x-xs-from-web".into(), "0".into()),
             ("x-khronos".into(), ts.to_string()),
-            ("x-ladon".into(), b64_encode(&be32(ts))),
-            ("x-argus".into(), b64_encode(&le32(ts))),
-            ("x-gorgon".into(), gorgon(&query, body, ts, rnd)),
+            ("x-ladon".into(), real_ladon),
+            ("x-argus".into(), real_argus),
+            ("x-gorgon".into(), gorgon_with_flags(&query, body, ts, rnd, [0, 0], 67503104)),
             ("x-helios".into(), helios(ts, rnd)),
             ("x-medusa".into(), med),
             ("x-tt-dt".into(), String::new()),

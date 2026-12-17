@@ -45,6 +45,8 @@ pub(crate) struct PlaybackRouteConfig {
     #[serde(default)]
     pub endpoint: String,
     #[serde(default)]
+    pub dr_scene: String,
+    #[serde(default)]
     pub device_level: i32,
     #[serde(default)]
     pub video_platform: i32,
@@ -84,9 +86,13 @@ pub(crate) struct PlaybackConfig {
     #[serde(default)]
     pub routes: Vec<String>,
     #[serde(default)]
+    pub dynamic: PlaybackRouteConfig,
+    #[serde(default)]
     pub legacy: PlaybackRouteConfig,
     #[serde(default)]
     pub single: PlaybackRouteConfig,
+    #[serde(default)]
+    pub videotab: PlaybackRouteConfig,
     #[serde(default)]
     pub apis: HashMap<String, ApiEndpointConfig>,
 }
@@ -102,16 +108,32 @@ impl Default for PlaybackConfig {
                 ROUTE_VIDEOTAB.to_string(),
                 ROUTE_LEGACY.to_string(),
             ],
+            dynamic: PlaybackRouteConfig {
+                endpoint: String::new(),
+                dr_scene: "default".to_string(),
+                device_level: 1,
+                video_platform: 1024,
+                need_all: yes,
+            },
             legacy: PlaybackRouteConfig {
                 endpoint: String::new(),
+                dr_scene: String::new(),
                 device_level: 1,
                 video_platform: 1024,
                 need_all: yes,
             },
             single: PlaybackRouteConfig {
                 endpoint: String::new(),
+                dr_scene: String::new(),
                 device_level: 0,
                 video_platform: 3,
+                need_all: yes,
+            },
+            videotab: PlaybackRouteConfig {
+                endpoint: String::new(),
+                dr_scene: String::new(),
+                device_level: 1,
+                video_platform: 1024,
                 need_all: yes,
             },
             apis: HashMap::new(),
@@ -226,6 +248,29 @@ impl PlaybackConfig {
         self.legacy.need_all.unwrap_or(true)
     }
 
+    /// dynamic 门的 dr_scene（远端 dynamic.dr_scene，缺省 default）。
+    pub(crate) fn dynamic_scene(&self) -> String {
+        let s = self.dynamic.dr_scene.trim();
+        if s.is_empty() { "default".to_string() } else { s.to_string() }
+    }
+    pub(crate) fn dynamic_device_level(&self) -> i32 {
+        if (0..=5).contains(&self.dynamic.device_level) { self.dynamic.device_level } else { 1 }
+    }
+    pub(crate) fn dynamic_video_platform(&self) -> i32 {
+        if (1..=10000).contains(&self.dynamic.video_platform) { self.dynamic.video_platform } else { 1024 }
+    }
+    pub(crate) fn dynamic_need_all(&self) -> bool {
+        self.dynamic.need_all.unwrap_or(true)
+    }
+    pub(crate) fn single_device_level(&self) -> i32 {
+        if (0..=5).contains(&self.single.device_level) && self.single.device_level > 0 { self.single.device_level } else { 1 }
+    }
+    pub(crate) fn single_video_platform(&self) -> i32 {
+        if (1..=10000).contains(&self.single.video_platform) { self.single.video_platform } else { 3 }
+    }
+    pub(crate) fn single_need_all(&self) -> bool {
+        self.single.need_all.unwrap_or(true)
+    }
     /// legacy 门的地址（绿果 v2.1.0 语义）。
     ///
     /// 远端 `legacy.endpoint` 非空且通过白名单时用它；否则返回 None，由调用方
@@ -429,14 +474,18 @@ mod tests {
             schema: 1,
             revision: rev,
             routes: vec![ROUTE_DYNAMIC.to_string(), ROUTE_LEGACY.to_string()],
+            dynamic: PlaybackRouteConfig::default(),
+            videotab: PlaybackRouteConfig::default(),
             legacy: PlaybackRouteConfig {
                 endpoint: "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1/".into(),
+                dr_scene: String::new(),
                 device_level: 1,
                 video_platform: 1024,
                 need_all: Some(true),
             },
             single: PlaybackRouteConfig {
                 endpoint: "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/".into(),
+                dr_scene: String::new(),
                 device_level: 0,
                 video_platform: 3,
                 need_all: Some(true),

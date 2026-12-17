@@ -57,7 +57,7 @@ fn legacy_door_url() -> String {
 const ANONYMOUS_PLAYER_URL: &str =
     "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1/";
 
-const VIDEO_TAB_PLAYER_PATH: &str = "/reading/bookapi/video_tab/multi_video_model/v1/";
+const VIDEO_TAB_PLAYER_PATH: &str = "/reading/bookapi/video_tab/video_model/v1/";
 
 const VIDEO_MODEL_PLAYER_PATH: &str = "/novel/player/video_model/v1/";
 
@@ -356,6 +356,7 @@ fn v5_playback_body(video_id: &str) -> ApiResult<Vec<u8>> {
     // 修复点：此前 device_level/video_platform/need_all 写死在源码里，远端改配置
     // 拉不动——这三项正是上游分流与档位的关键旋钮。
     let config = crate::upstream::playback_config::current();
+    // 绿果 core-v1.4.1：legacy 门走 GetVideoModelRequest（无 dr_scene，map 用 "1"）。
     let plain = serde_json::to_vec(&json!({
         "biz_param": {
             "detail_page_version": 0,
@@ -369,9 +370,10 @@ fn v5_playback_body(video_id: &str) -> ApiResult<Vec<u8>> {
             "video_platform": config.legacy_video_platform(),
         },
         "mixed_video_id_map": {
-            "1004": [video_id],
+            "1": [video_id],
         },
-        "dr_scene": "player",
+        "video_id": video_id,
+        "content_type": 1,
     }))
     .map_err(|e| ApiError::Internal(format!("marshal v5 playback body: {e}")))?;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -383,6 +385,38 @@ fn v5_playback_body(video_id: &str) -> ApiResult<Vec<u8>> {
         .map_err(|e| ApiError::Internal(format!("gzip v5 playback body: {e}")))
 }
 
+/// 绿果 core-v1.4.1 dynamic 门 body：MGetVideoModelV2Request（dr_scene 来自配置，
+/// 默认 default；带 caller_scene=player，map 用 "1"，没有 video_id/content_type）。
+fn dynamic_playback_body(video_id: &str) -> ApiResult<Vec<u8>> {
+    let config = crate::upstream::playback_config::current();
+    let dr_scene = config.dynamic_scene();
+    let plain = serde_json::to_vec(&json!({
+        "biz_param": {
+            "detail_page_version": 0,
+            "device_level": config.dynamic_device_level(),
+            "disable_digg_stat": false,
+            "disable_video_relate_book": false,
+            "need_all_video_definition": config.dynamic_need_all(),
+            "need_mp4_align": false,
+            "use_os_player": false,
+            "use_server_dns": false,
+            "video_platform": config.dynamic_video_platform(),
+            "caller_scene": "player",
+        },
+        "dr_scene": dr_scene,
+        "mixed_video_id_map": {
+            "1": [video_id],
+        },
+    }))
+    .map_err(|e| ApiError::Internal(format!("marshal dynamic playback body: {e}")))?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(&plain)
+        .map_err(|e| ApiError::Internal(format!("gzip dynamic playback body: {e}")))?;
+    encoder
+        .finish()
+        .map_err(|e| ApiError::Internal(format!("gzip dynamic playback body: {e}")))
+}
 fn anonymous_playback_body(video_id: &str) -> ApiResult<Vec<u8>> {
     let plain = serde_json::to_vec(&json!({
         "biz_param": {
@@ -414,20 +448,17 @@ fn anonymous_playback_body(video_id: &str) -> ApiResult<Vec<u8>> {
 }
 
 fn video_model_body(video_id: &str) -> ApiResult<Vec<u8>> {
+    // 绿果 core-v1.4.1 single 线路：POST /novel/player/video_model/v1/
     let plain = serde_json::to_vec(&json!({
         "biz_param": {
             "detail_page_version": 0,
-            "device_level": 3,
-            "disable_digg_stat": false,
-            "from_video_id": "",
+            "device_level": 1,
             "need_all_video_definition": true,
             "need_mp4_align": false,
-            "source": 9,
             "use_os_player": false,
             "use_server_dns": false,
             "video_platform": 3,
         },
-        "content_type": 1004,
         "video_id": video_id,
     }))
     .map_err(|error| ApiError::Internal(format!("marshal video model body: {error}")))?;
@@ -444,6 +475,7 @@ struct PlaybackBodies {
     anonymous: Vec<u8>,
     v5: Vec<u8>,
     model: Vec<u8>,
+    dynamic: Vec<u8>,
 }
 
 impl PlaybackBodies {
@@ -452,6 +484,7 @@ impl PlaybackBodies {
             anonymous: anonymous_playback_body(video_id)?,
             v5: v5_playback_body(video_id)?,
             model: video_model_body(video_id)?,
+            dynamic: dynamic_playback_body(video_id)?,
         })
     }
 }
@@ -522,9 +555,9 @@ fn video_tab_query(video_id: &str) -> Vec<(&str, &str)> {
         ("video_id", video_id),
         ("video_id_type", "0"),
         ("device_level", "1"),
-        ("need_all_video_definition", "1"),
-        ("need_mp4_align", "0"),
-        ("use_os_player", "0"),
+        ("need_all_video_definition", "true"),
+        ("need_mp4_align", "false"),
+        ("use_os_player", "false"),
         ("video_platform", "1024"),
         ("source", "0"),
         ("from_video_id", ""),
@@ -702,6 +735,10 @@ async fn attempt_playback_route_inner(
             }
             // legacy 门：地址取远端 playback-config.legacy.endpoint（缺失回退内置）。
             playback_post(ctx, &legacy_door_url(), &bodies.v5, pin, deadline).await
+        }
+        Door::Single => {
+            let base = format!("{}{}", route.host(), VIDEO_MODEL_PLAYER_PATH);
+            playback_post(ctx, &base, &bodies.model, pin, deadline).await
         }
         Door::VideoModel => {
             let base = format!("{}{}", route.host(), VIDEO_MODEL_PLAYER_PATH);
@@ -3956,6 +3993,18 @@ pub struct CencIndex {
     pub patches: Vec<CencPatch>,
     /// Sorted by `off`; ranges never overlap in a well-formed file.
     pub ranges: Vec<CencEncRange>,
+    /// 绿果 core-v1.4.1 HEVC 修复：可选的带内 NAL 修正参数
+    /// `(nal_len_size, target_level_idc)`；None 表示没有发现需要修正的 HEVC 轨。
+    pub hevc_inband: Option<(usize, u8)>,
+    /// 需要做带内参数集等级修正的 HEVC 样本区间（绝对文件偏移）。
+    pub hevc_samples: Vec<CencEncRangePlaceholder>,
+}
+
+/// 仅用于记录样本区间（off/size），不带加密参数。
+#[derive(Debug, Clone, Default)]
+pub struct CencEncRangePlaceholder {
+    pub off: u64,
+    pub size: u64,
 }
 
 /// Builds the index from a byte slice holding either a whole MP4 or exactly
@@ -3970,6 +4019,7 @@ fn build_cenc_index(
 ) -> Result<Option<CencIndex>, String> {
     let mut index = CencIndex::default();
     let mut any_encrypted_entry = false;
+    let mut hevc_samples: Vec<CencEncRangePlaceholder> = Vec::new();
     for boxes in mp4_track_boxes(data) {
         if boxes.get(b"encv").is_some_and(|v| !v.is_empty())
             || boxes.get(b"enca").is_some_and(|v| !v.is_empty())
@@ -3977,10 +4027,25 @@ fn build_cenc_index(
             any_encrypted_entry = true;
         }
         collect_sample_entry_patches(data, &boxes, base_off, &mut index.patches);
+        let is_hevc = boxes.get(b"hvcC").is_some_and(|v| !v.is_empty());
         let senc_boxes = boxes.get(b"senc").cloned().unwrap_or_default();
         let stsz_boxes = boxes.get(b"stsz").cloned().unwrap_or_default();
         let stsc_boxes = boxes.get(b"stsc").cloned().unwrap_or_default();
         if senc_boxes.is_empty() || stsz_boxes.is_empty() || stsc_boxes.is_empty() {
+            // 仍然需要记录 HEVC 样本区间（带内修正按样本起点定位）。
+            if is_hevc && !stsz_boxes.is_empty() && !stsc_boxes.is_empty() {
+                if let Some(chunk_box) = boxes.get(b"stco").and_then(|v| v.first()).or_else(|| boxes.get(b"co64").and_then(|v| v.first())) {
+                    let sample_sizes = parse_stsz(data, stsz_boxes[0]);
+                    let chunk_offsets = parse_chunk_offsets(data, *chunk_box);
+                    let stsc_entries = parse_stsc(data, stsc_boxes[0]);
+                    let samples = sample_offsets(&stsc_entries, &chunk_offsets, &sample_sizes);
+                    for s in samples {
+                        if s.size > 0 {
+                            hevc_samples.push(CencEncRangePlaceholder { off: s.off as u64, size: s.size as u64 });
+                        }
+                    }
+                }
+            }
             continue;
         }
         let chunk_box = if let Some(b) = boxes.get(b"stco").and_then(|v| v.first()) {
@@ -3995,6 +4060,13 @@ fn build_cenc_index(
         let chunk_offsets = parse_chunk_offsets(data, chunk_box);
         let stsc_entries = parse_stsc(data, stsc_boxes[0]);
         let samples = sample_offsets(&stsc_entries, &chunk_offsets, &sample_sizes);
+        if is_hevc {
+            for s in &samples {
+                if s.size > 0 {
+                    hevc_samples.push(CencEncRangePlaceholder { off: s.off as u64, size: s.size as u64 });
+                }
+            }
+        }
         let mut iv_size = track_iv_size(data, &boxes);
         if iv_size == 0 {
             iv_size = 8;
@@ -4054,6 +4126,23 @@ fn build_cenc_index(
     }
     if !any_encrypted_entry {
         return Ok(None);
+    }
+    // 绿果 core-v1.4.1（e7f697c / 7a5aff2 / 2a976d4）：片源常把 HEVC
+    // general_level_idc 写成 186（Level 6.2），严格按等级过滤的播放器会拒播。
+    // 按分辨率 + VPS 声明的 DPB 帧数重算等级，并同步改 hvcC、VPS、SPS。
+    let mut patched_moov = data.to_vec();
+    if let Some((nal_len_size, level)) = patch_hevc_moov(&mut patched_moov) {
+        for (i, (&old, &new)) in data.iter().zip(patched_moov.iter()).enumerate() {
+            if old != new {
+                index.patches.push(CencPatch {
+                    off: base_off + i as u64,
+                    bytes: vec![new],
+                });
+            }
+        }
+        index.hevc_inband = Some((nal_len_size, level));
+        index.hevc_samples = hevc_samples;
+        index.hevc_samples.sort_by_key(|s| s.off);
     }
     index.patches.sort_by_key(|p| p.off);
     index.ranges.sort_by_key(|r| r.off);
@@ -4195,6 +4284,20 @@ pub(crate) fn apply_cenc_index(
             }
             pos += take as u64;
             stream_pos += take as u64;
+        }
+    }
+    // 带内 VPS/SPS 参数集等级同步（与 moov/hvcC 一致）。只处理样本起点落在
+    // 当前缓冲内的样本，避免跨 chunk 截断误改。
+    if let Some((nal_len_size, level)) = index.hevc_inband {
+        for s in &index.hevc_samples {
+            if s.off < buf_start || s.off >= buf_end {
+                continue;
+            }
+            let rel = (s.off - buf_start) as usize;
+            let take = (buf.len() - rel).min(s.size as usize).min(8192);
+            if take > 0 {
+                patch_inband_hevc_sample(&mut buf[rel..rel + take], nal_len_size, level);
+            }
         }
     }
     Ok(())
@@ -4401,6 +4504,319 @@ fn parse_senc(data: &[u8], b: Mp4Box, iv_size: usize) -> Vec<SencEntry> {
     entries
 }
 
+
+// ===========================================================================
+// 绿果 core-v1.4.1：HEVC 等级修正（移植自 core/src/cenc/mp4.rs）
+// ===========================================================================
+
+fn hevc_max_dpb_size(max_luma_ps: u64, luma_ps: u64) -> u64 {
+    const MAX_DPB_PIC_BUF: u64 = 6;
+    if luma_ps <= max_luma_ps / 4 {
+        (4 * MAX_DPB_PIC_BUF).min(16)
+    } else if luma_ps <= max_luma_ps / 2 {
+        (2 * MAX_DPB_PIC_BUF).min(16)
+    } else if luma_ps <= (3 * max_luma_ps) / 4 {
+        ((4 * MAX_DPB_PIC_BUF) / 3).min(16)
+    } else {
+        MAX_DPB_PIC_BUF
+    }
+}
+
+fn hevc_level_idc_for(width: u64, height: u64, required_dpb: u64) -> u8 {
+    const LEVELS: &[(u8, u64, u64)] = &[
+        (30, 36_864, 552_960),
+        (60, 122_880, 3_686_400),
+        (63, 245_760, 7_372_800),
+        (90, 552_960, 16_588_800),
+        (93, 983_040, 33_177_600),
+        (120, 2_228_224, 66_846_720),
+        (123, 2_228_224, 133_693_440),
+        (150, 8_912_896, 267_386_880),
+        (153, 8_912_896, 534_773_760),
+        (156, 8_912_896, 1_069_547_520),
+        (180, 35_651_584, 1_069_547_520),
+        (183, 35_651_584, 2_139_095_040),
+        (186, 35_651_584, 4_278_190_080),
+    ];
+    let luma_ps = width.saturating_mul(height);
+    let luma_sr = luma_ps.saturating_mul(60);
+    for &(idc, max_ps, max_sr) in LEVELS {
+        if luma_ps <= max_ps && luma_sr <= max_sr && hevc_max_dpb_size(max_ps, luma_ps) >= required_dpb {
+            return idc;
+        }
+    }
+    186
+}
+
+struct RbspBits<'a> {
+    bytes: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> RbspBits<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, bit_pos: 0 }
+    }
+    fn read_bit(&mut self) -> Option<u8> {
+        let byte_idx = self.bit_pos >> 3;
+        if byte_idx >= self.bytes.len() {
+            return None;
+        }
+        let bit_shift = 7 - (self.bit_pos & 7);
+        self.bit_pos += 1;
+        Some((self.bytes[byte_idx] >> bit_shift) & 1)
+    }
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | (self.read_bit()? as u32);
+        }
+        Some(v)
+    }
+    fn skip_bits(&mut self, n: usize) -> Option<()> {
+        if self.bit_pos.checked_add(n)? > self.bytes.len() * 8 {
+            return None;
+        }
+        self.bit_pos += n;
+        Some(())
+    }
+    fn read_ue(&mut self) -> Option<u64> {
+        let mut zeros = 0usize;
+        while self.read_bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(zeros)? as u64;
+        Some(((1u64 << zeros) - 1) + suffix)
+    }
+}
+
+fn parse_vps_max_dpb(nal: &[u8]) -> Option<u64> {
+    if nal.len() <= 2 {
+        return None;
+    }
+    let mut rbsp = Vec::with_capacity(nal.len() - 2);
+    let mut zeros = 0usize;
+    for &b in &nal[2..] {
+        if zeros == 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        rbsp.push(b);
+    }
+    let mut r = RbspBits::new(&rbsp);
+    r.skip_bits(12)?;
+    let max_sub_layers_minus1 = r.read_bits(3)? as usize;
+    r.skip_bits(17)?;
+    r.skip_bits(96)?;
+    let mut sub_layer_flags = [(false, false); 7];
+    for flag in sub_layer_flags.iter_mut().take(max_sub_layers_minus1) {
+        let p = r.read_bit()? != 0;
+        let l = r.read_bit()? != 0;
+        *flag = (p, l);
+    }
+    if max_sub_layers_minus1 > 0 {
+        r.skip_bits((8 - max_sub_layers_minus1) * 2)?;
+    }
+    for &(p, l) in sub_layer_flags.iter().take(max_sub_layers_minus1) {
+        if p {
+            r.skip_bits(88)?;
+        }
+        if l {
+            r.skip_bits(8)?;
+        }
+    }
+    let ordering_present = r.read_bit()? != 0;
+    let start = if ordering_present { 0 } else { max_sub_layers_minus1 };
+    let mut max_dpb = 1u64;
+    for _ in start..=max_sub_layers_minus1 {
+        let dpb_m1 = r.read_ue()?;
+        let _reorder = r.read_ue()?;
+        let _latency = r.read_ue()?;
+        max_dpb = max_dpb.max(dpb_m1.saturating_add(1));
+    }
+    Some(max_dpb.clamp(1, 16))
+}
+
+fn hvcc_required_dpb(d: &[u8], hvcc: &Mp4Box) -> u64 {
+    let p = hvcc.off + hvcc.header;
+    let end = (hvcc.off + hvcc.size).min(d.len());
+    if p + 23 > end {
+        return 8;
+    }
+    let arrays = d[p + 22] as usize;
+    let mut at = p + 23;
+    for _ in 0..arrays {
+        if at + 3 > end {
+            break;
+        }
+        let nal_type = d[at] & 0x3f;
+        let count = u16::from_be_bytes([d[at + 1], d[at + 2]]) as usize;
+        at += 3;
+        for _ in 0..count {
+            if at + 2 > end {
+                return 8;
+            }
+            let len = u16::from_be_bytes([d[at], d[at + 1]]) as usize;
+            at += 2;
+            if at + len > end {
+                return 8;
+            }
+            if nal_type == 32 {
+                if let Some(dpb) = parse_vps_max_dpb(&d[at..at + len]) {
+                    return dpb;
+                }
+            }
+            at += len;
+        }
+    }
+    8
+}
+
+fn patch_nal_rbsp_level(nal: &mut [u8], target: usize, level: u8) {
+    if nal.len() <= 2 {
+        return;
+    }
+    let mut rbsp = 0usize;
+    let mut zeros = 0usize;
+    for b in &mut nal[2..] {
+        if zeros == 2 && *b == 3 {
+            zeros = 0;
+            continue;
+        }
+        if rbsp == target {
+            *b = level;
+            return;
+        }
+        zeros = if *b == 0 { zeros + 1 } else { 0 };
+        rbsp += 1;
+    }
+}
+
+fn patch_inband_hevc_sample(sample: &mut [u8], nal_len_size: usize, level: u8) {
+    if !(1..=4).contains(&nal_len_size) {
+        return;
+    }
+    let mut pos = 0usize;
+    while pos + nal_len_size <= sample.len() {
+        let mut nal_len = 0usize;
+        for &b in &sample[pos..pos + nal_len_size] {
+            nal_len = (nal_len << 8) | (b as usize);
+        }
+        let nal_start = pos + nal_len_size;
+        if nal_len == 0 || nal_len > sample.len() - nal_start {
+            break;
+        }
+        let nal_end = nal_start + nal_len;
+        if nal_len > 2 {
+            let nal_type = (sample[nal_start] >> 1) & 0x3F;
+            if nal_type < 32 {
+                break;
+            }
+            match nal_type {
+                32 => patch_nal_rbsp_level(&mut sample[nal_start..nal_end], 15, level),
+                33 => patch_nal_rbsp_level(&mut sample[nal_start..nal_end], 12, level),
+                _ => {}
+            }
+        }
+        pos = nal_end;
+    }
+}
+
+fn patch_parameter_set_level(d: &mut [u8], hvcc: &Mp4Box, level: u8) {
+    let p = hvcc.off + hvcc.header;
+    let end = (hvcc.off + hvcc.size).min(d.len());
+    if p + 23 > end {
+        return;
+    }
+    let arrays = d[p + 22] as usize;
+    let mut at = p + 23;
+    for _ in 0..arrays {
+        if at + 3 > end {
+            return;
+        }
+        let target = match d[at] & 0x3f {
+            32 => Some(15usize),
+            33 => Some(12usize),
+            _ => None,
+        };
+        let count = u16::from_be_bytes([d[at + 1], d[at + 2]]) as usize;
+        at += 3;
+        for _ in 0..count {
+            if at + 2 > end {
+                return;
+            }
+            let len = u16::from_be_bytes([d[at], d[at + 1]]) as usize;
+            at += 2;
+            if at + len > end {
+                return;
+            }
+            if let Some(target) = target {
+                patch_nal_rbsp_level(&mut d[at..at + len], target, level);
+            }
+            at += len;
+        }
+    }
+}
+
+fn is_visual_entry(typ: &[u8; 4]) -> bool {
+    matches!(typ, b"encv" | b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"bvc2" | b"av01" | b"dvh1")
+}
+
+/// 原地修正 moov 中 HEVC 样本条的 hvcC / VPS / SPS 等级。返回 (nal_len_size, level)。
+fn patch_hevc_moov(d: &mut [u8]) -> Option<(usize, u8)> {
+    let top = iter_boxes(d, 0, d.len()).into_iter().find(|b| b.typ == *b"moov")?;
+    let mut patched: Option<(usize, u8)> = None;
+    for trak in iter_boxes(d, top.off + top.header, top.off + top.size) {
+        if trak.typ != *b"trak" {
+            continue;
+        }
+        let Some(mdia) = iter_boxes(d, trak.off + trak.header, trak.off + trak.size).into_iter().find(|b| b.typ == *b"mdia") else { continue };
+        let Some(minf) = iter_boxes(d, mdia.off + mdia.header, mdia.off + mdia.size).into_iter().find(|b| b.typ == *b"minf") else { continue };
+        let Some(stbl) = iter_boxes(d, minf.off + minf.header, minf.off + minf.size).into_iter().find(|b| b.typ == *b"stbl") else { continue };
+        let Some(stsd) = iter_boxes(d, stbl.off + stbl.header, stbl.off + stbl.size).into_iter().find(|b| b.typ == *b"stsd") else { continue };
+        for entry in iter_boxes(d, stsd.off + stsd.header + 8, stsd.off + stsd.size) {
+            if !is_visual_entry(&entry.typ) {
+                continue;
+            }
+            let pay = entry.off + entry.header;
+            let entry_end = (entry.off + entry.size).min(d.len());
+            if pay + 78 > entry_end {
+                continue;
+            }
+            let width = u16::from_be_bytes([d[pay + 24], d[pay + 25]]) as u64;
+            let height = u16::from_be_bytes([d[pay + 26], d[pay + 27]]) as u64;
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let child_start = pay + 78;
+            let Some(hvcc) = iter_boxes(d, child_start, entry_end).into_iter().find(|b| b.typ == *b"hvcC") else { continue };
+            let hp = hvcc.off + hvcc.header;
+            let hend = (hvcc.off + hvcc.size).min(d.len());
+            if hp + 23 > hend {
+                continue;
+            }
+            let declared = d[hp + 12];
+            let required_dpb = hvcc_required_dpb(d, &hvcc);
+            let target = hevc_level_idc_for(width, height, required_dpb);
+            if declared <= target {
+                continue;
+            }
+            d[hp + 12] = target;
+            patch_parameter_set_level(d, &hvcc, target);
+            let nal_len_size = ((d[hp + 21] & 0x03) as usize) + 1;
+            patched = Some((nal_len_size, target));
+        }
+    }
+    patched
+}
+
 fn aes_encrypt_block(key: &[u8], block: &[u8; 16]) -> Result<[u8; 16], String> {
     use aes::cipher::generic_array::GenericArray;
     use aes::cipher::{BlockEncrypt, KeyInit};
@@ -4427,6 +4843,16 @@ fn aes_encrypt_block(key: &[u8], block: &[u8; 16]) -> Result<[u8; 16], String> {
     out.copy_from_slice(&b);
     Ok(out)
 }
+
+
+    #[test]
+    fn hevc_level_matches_resolution_and_dpb() {
+        assert_eq!(hevc_level_idc_for(1080, 1920, 8), 150);
+        assert_eq!(hevc_level_idc_for(1080, 1920, 6), 123);
+        assert_eq!(hevc_level_idc_for(720, 1280, 7), 120);
+        assert_eq!(hevc_level_idc_for(962, 540, 7), 93);
+        assert_eq!(hevc_level_idc_for(3840, 2160, 6), 153);
+    }
 
 pub fn register(s: &mut Server) {
     s.add_route("video", handle_video);

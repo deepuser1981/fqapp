@@ -58,9 +58,9 @@ fn build_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("http client: {e}"))
 }
 /// 红果单集 UA（绿果 miniReelSingleUA）。
-const MINI_SINGLE_UA: &str = "com.phoenix.read/73932 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)";
+const MINI_SINGLE_UA: &str = "com.phoenix.read/74332 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)";
 /// 激活用 UA（绿果 activateDevice single 分支）。
-const ACTIVATE_UA: &str = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)";
+const ACTIVATE_UA: &str = MINI_SINGLE_UA;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(8);
 const ACTIVATE_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -206,19 +206,19 @@ fn single_payload(d: &PassportDevice, stamp: i64) -> Vec<u8> {
     let scalars: Vec<(&str, Value)> = vec![
         ("aid", json!(8662)),
         ("access", s("wifi")),
-        ("app_version", s("7.3.9.32")),
-        ("app_version_minor", s("7.3.9.32")),
-        ("version_code", json!(73932)),
-        ("manifest_version_code", json!(73932)),
-        ("update_version_code", json!(73932)),
-        ("channel", s("xiaomi_8662_64")),
-        ("device_brand", s("Xiaomi")),
-        ("device_manufacturer", s("Xiaomi")),
-        ("device_model", s("23127PN0CC")),
-        ("os_api", json!(34)),
-        ("os_version", s("14")),
-        ("density_dpi", json!(460)),
-        ("resolution", s("2670x1200")),
+        ("app_version", s("7.4.3.32")),
+        ("app_version_minor", s("7.4.3.32")),
+        ("version_code", json!(74332)),
+        ("manifest_version_code", json!(74332)),
+        ("update_version_code", json!(74332)),
+        ("channel", s("vivo_8662_64")),
+        ("device_brand", s("HONOR")),
+        ("device_manufacturer", s("HONOR")),
+        ("device_model", s("PGT-AN10")),
+        ("os_api", json!(31)),
+        ("os_version", s("12")),
+        ("density_dpi", json!(280)),
+        ("resolution", s("1920x1080")),
         ("device_id", s("0")),
         ("install_id", s("0")),
         ("req_id", s(&d.client_udid)),
@@ -226,7 +226,7 @@ fn single_payload(d: &PassportDevice, stamp: i64) -> Vec<u8> {
         ("device_platform", s("android")),
         ("device_category", s("phone")),
         ("os", s("Android")),
-        ("display_density", s("xxxhdpi")),
+        ("display_density", s("xhdpi")),
         ("language", s("zh")),
         ("timezone", json!(8)),
         ("tz_name", s("Asia/Shanghai")),
@@ -282,27 +282,27 @@ fn single_device_query(d: &PassportDevice, stamp_ms: i64) -> Vec<(String, String
         s("iid", "0"),
         s("device_id", "0"),
         s("ac", "wifi"),
-        s("channel", "xiaomi_8662_64"),
+        s("channel", "vivo_8662_64"),
         s("aid", "8662"),
         s("app_name", "novelread"),
         s("cdid", &d.cdid),
-        s("version_code", "73932"),
-        s("version_name", "7.3.9.32"),
+        s("version_code", "74332"),
+        s("version_name", "7.4.3.32"),
         s("device_platform", "android"),
         s("os", "android"),
         s("ssmix", "a"),
-        s("device_type", "23127PN0CC"),
-        s("device_brand", "Xiaomi"),
+        s("device_type", "PGT-AN10"),
+        s("device_brand", "HONOR"),
         s("language", "zh"),
-        s("os_api", "34"),
-        s("os_version", "14"),
-        s("manifest_version_code", "73932"),
-        s("resolution", "1200*2670"),
-        s("dpi", "460"),
-        s("update_version_code", "73932"),
+        s("os_api", "31"),
+        s("os_version", "12"),
+        s("manifest_version_code", "74332"),
+        s("resolution", "1920*1080"),
+        s("dpi", "280"),
+        s("update_version_code", "74332"),
         s("host_abi", "arm64-v8a"),
         s("dragon_device_type", "phone"),
-        s("pv_player", "73932"),
+        s("pv_player", "74332"),
         s("compliance_status", "0"),
         s("need_personal_recommend", "1"),
         s("player_so_load", "1"),
@@ -514,13 +514,13 @@ pub(crate) async fn activate_device(d: &MiniReelDevice) -> Result<String, String
     let q = vec![
         ("aid".to_string(), "8662".to_string()),
         ("app_name".to_string(), "novelread".to_string()),
-        ("channel".to_string(), "xiaomi_8662_64".to_string()),
+        ("channel".to_string(), "vivo_8662_64".to_string()),
         ("device_id".to_string(), d.device_id.clone()),
         ("iid".to_string(), d.install_id.clone()),
         ("device_platform".to_string(), "android".to_string()),
         ("os".to_string(), "android".to_string()),
-        ("version_code".to_string(), "73932".to_string()),
-        ("version_name".to_string(), "7.3.9.32".to_string()),
+        ("version_code".to_string(), "74332".to_string()),
+        ("version_name".to_string(), "7.4.3.32".to_string()),
         ("_rticket".to_string(), stamp.to_string()),
     ];
     let client = build_client(ACTIVATE_TIMEOUT)?;
@@ -635,7 +635,20 @@ pub(crate) fn legacy_body_with(
     need_all: bool,
 ) -> Vec<u8> {
     let payload = format!(
-        r#"{{"biz_param":{{"detail_page_version":0,"device_level":{device_level},"disable_digg_stat":false,"disable_video_relate_book":false,"need_all_video_definition":{need_all},"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":{video_platform}}},"dr_scene":"player","mixed_video_id_map":{{"1004":["{video_id}"]}},"video_id":"{video_id}","content_type":1}}"#
+        r#"{{"biz_param":{{"detail_page_version":0,"device_level":{device_level},"disable_digg_stat":false,"disable_video_relate_book":false,"need_all_video_definition":{need_all},"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":{video_platform}}},"mixed_video_id_map":{{"1":["{video_id}"]}},"video_id":"{video_id}","content_type":1}}"#
+    );
+    crate::crypto::gzip(payload.as_bytes())
+}
+
+/// 绿果 core-v1.4.1 dynamic 门 body（dr_scene 读配置，默认 default，map 用 "1"）。
+pub(crate) fn dynamic_body(video_id: &str) -> Vec<u8> {
+    let config = crate::upstream::playback_config::current();
+    let dr_scene = config.dynamic_scene();
+    let device_level = config.dynamic_device_level();
+    let video_platform = config.dynamic_video_platform();
+    let need_all = config.dynamic_need_all();
+    let payload = format!(
+        r#"{{"biz_param":{{"detail_page_version":0,"device_level":{device_level},"disable_digg_stat":false,"disable_video_relate_book":false,"need_all_video_definition":{need_all},"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":{video_platform},"caller_scene":"player"}},"dr_scene":"{dr_scene}","mixed_video_id_map":{{"1":["{video_id}"]}}}}"#
     );
     crate::crypto::gzip(payload.as_bytes())
 }
@@ -644,7 +657,7 @@ pub(crate) fn legacy_body_with(
 ///
 /// 空 body 时会换一台新设备重试一次（对齐绿果的空 body 刷新逻辑）。
 pub(crate) async fn fetch_dynamic_scene(video_id: &str) -> Result<Vec<u8>, String> {
-    let body = legacy_body(video_id);
+    let body = dynamic_body(video_id);
     let mut last = String::new();
     for attempt in 0..2 {
         if attempt == 1 {
@@ -660,9 +673,9 @@ pub(crate) async fn fetch_dynamic_scene(video_id: &str) -> Result<Vec<u8>, Strin
         };
         let nonce = crate::sign::medusa_v5::new_process_nonce();
         let now = crate::timeutil::now_millis();
-        let base = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/default/v1/";
+        let base = format!("https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/{}/v1/", crate::upstream::playback_config::current().dynamic_scene());
         let (url, headers) = crate::sign::medusa_v5::sign_mobile_v5(
-            base,
+            &base,
             &legacy_params(&dev),
             Some(&body),
             now,
@@ -725,8 +738,8 @@ mod tests {
         let j: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(j["magic_tag"], "ss_app_log");
         assert_eq!(j["header"]["aid"], 8662);
-        assert_eq!(j["header"]["app_version"], "7.3.9.32");
-        assert_eq!(j["header"]["device_model"], "23127PN0CC");
+        assert_eq!(j["header"]["app_version"], "7.4.3.32");
+        assert_eq!(j["header"]["device_model"], "PGT-AN10");
         assert_eq!(j["header"]["oaid"]["req_id"], "cdid-1");
     }
 
@@ -792,9 +805,9 @@ mod tests {
         let body = legacy_body(video_id);
         let params = legacy_params(&dev);
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let base = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/default/v1/";
+        let base = format!("https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/{}/v1/", crate::upstream::playback_config::current().dynamic_scene());
         let (url, headers) = crate::sign::medusa_v5::sign_mobile_v5(
-            base, &params, Some(&body), now, &who, &dev.device_id, &nonce, 0,
+            &base, &params, Some(&body), now, &who, &dev.device_id, &nonce, 0,
         )
         .expect("签名应成功");
         let client = build_client(std::time::Duration::from_secs(20)).unwrap();
@@ -845,9 +858,9 @@ mod tests {
         crate::sign::medusa_v5::set_fixed_random(vec![
             0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8,
         ]);
-        let base = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/default/v1/";
+        let base = format!("https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/{}/v1/", crate::upstream::playback_config::current().dynamic_scene());
         let result = crate::sign::medusa_v5::sign_mobile_v5(
-            base,
+            &base,
             &params,
             Some(&body),
             1795617433000,

@@ -11,21 +11,36 @@ use rand::Rng;
 /// the legacy signer below: the KSA assigns `s[i] = s[j]` instead of swapping,
 /// and that quirk is part of the accepted wire output.
 pub(crate) fn generate_v5_gorgon(query: &str, body: &[u8], ts: u32, nonce: u16) -> String {
+    generate_v5_gorgon_with_flags(query, body, ts, nonce, [0x40, 1], 67503104)
+}
+
+/// Generalized 8404 gorgon with explicit flags and SDK code.
+/// Upstream core-v1.4.1 uses flags `[0, 0]` for V3 playback and
+/// `[flags[0], flags[1]]` with sdk code `0x040a0300` (67764992) for V5 playback;
+/// cleared flags strip the playback risk bits `0x40` / `0x01`.
+pub(crate) fn generate_v5_gorgon_with_flags(
+    query: &str,
+    body: &[u8],
+    ts: u32,
+    nonce: u16,
+    flags: [u8; 2],
+    sdk_code: u32,
+) -> String {
     let mut data = Vec::with_capacity(20);
     data.extend_from_slice(&Md5::digest(query.as_bytes())[..4]);
     data.extend_from_slice(&Md5::digest(body)[..4]);
     data.extend_from_slice(&[0u8; 4]);
-    data.extend_from_slice(&67503104u32.to_le_bytes());
+    data.extend_from_slice(&sdk_code.to_le_bytes());
     data.extend_from_slice(&ts.to_be_bytes());
 
     let key = [
         0x4a,
-        0x40,
+        flags[0],
         0x16,
         (nonce >> 8) as u8,
         0x47,
         0x6c,
-        1,
+        flags[1],
         nonce as u8,
     ];
     let mut table = [0u8; 256];
@@ -56,7 +71,7 @@ pub(crate) fn generate_v5_gorgon(query: &str, body: &[u8], ts: u32, nonce: u16) 
 
     let mut out = String::with_capacity(6 + data.len() * 2);
     out.push_str("8404");
-    for byte in [nonce as u8, (nonce >> 8) as u8, 0x40, 1] {
+    for byte in [nonce as u8, (nonce >> 8) as u8, flags[0], flags[1]] {
         out.push_str(&format!("{byte:02x}"));
     }
     for byte in data {

@@ -3,7 +3,7 @@
 //!
 //! 与 fqapp 现有 `v5.rs::medusa` 共享底层原语（SM3 / hash_f13_v5 / xmxor /
 //! AesV5 / proto writer），但**信封字段与常量不同**：
-//!   - flags = 4480000000000000（不是全零）
+//!   - flags 全零（绿果 core-v1.4.1 清风险位：不再写 4480…）
 //!   - device proto 1..14,16..21(float 0),22..38（field5=secToken, 25/26/27=started, 28=nowMs）
 //!   - nested = {305,4,694367,1621072674}
 //!   - message field16=secToken, field17=ts, field21=312
@@ -179,23 +179,35 @@ fn medusa_token(nonce: &str) -> String {
 
 /// 绿果 `sign.gorgon`（sign.go:222-262）：8404 方案，body 参与摘要。
 fn gorgon_8404(query: &str, body: Option<&[u8]>, ts: u32, rnd: u32) -> String {
+    gorgon_8404_with_flags(query, body, ts, rnd, [0, 0], 0x040a_0300)
+}
+
+/// 绿果 core-v1.4.1 `gorgon_with_flags`：8404 方案，flags / sdk_code 可变。
+fn gorgon_8404_with_flags(
+    query: &str,
+    body: Option<&[u8]>,
+    ts: u32,
+    rnd: u32,
+    flags: [u8; 2],
+    sdk_code: u32,
+) -> String {
     let q4 = md5(query.as_bytes())[..4].to_vec();
     let b4 = body.map(|b| md5(b)[..4].to_vec()).unwrap_or_else(|| vec![0u8; 4]);
     let mut inp = Vec::with_capacity(20);
     inp.extend_from_slice(&q4);
     inp.extend_from_slice(&b4);
     inp.extend_from_slice(&[0u8; 4]);
-    inp.extend_from_slice(&le32(67503104));
+    inp.extend_from_slice(&le32(sdk_code));
     inp.extend_from_slice(&ts.to_be_bytes());
 
     let key = [
         0x4au8,
-        0x40,
+        flags[0],
         0x16,
         ((rnd >> 8) & 255) as u8,
         0x47,
         0x6c,
-        1,
+        flags[1],
         (rnd & 255) as u8,
     ];
     let mut s: [u8; 256] = core::array::from_fn(|i| i as u8);
@@ -220,7 +232,12 @@ fn gorgon_8404(query: &str, body: Option<&[u8]>, ts: u32, rnd: u32) -> String {
         out[i] = !((nxt ^ value).reverse_bits() ^ 20);
     }
     let mut sb = String::from("8404");
-    sb.push_str(&hex(&[(rnd & 255) as u8, ((rnd >> 8) & 255) as u8, 0x40, 1]));
+    sb.push_str(&hex(&[
+        (rnd & 255) as u8,
+        ((rnd >> 8) & 255) as u8,
+        flags[0],
+        flags[1],
+    ]));
     for x in out {
         sb.push_str(&format!("{x:02x}"));
     }
@@ -297,7 +314,7 @@ fn medusa_v5(
     let body_md5 = md5(body.unwrap_or(&[]));
     // hash_f13_v5 内部要求 iv&15==12，签名循环已保证。
     let f13 = hash_f13_v5(&qh, &body_md5, ts);
-    let flags = unhex("4480000000000000");
+    let flags = [0u8; 8];
     let did = &who.device_id;
     let brand = if who.device_type.is_empty() {
         "HONOR"
@@ -410,7 +427,7 @@ fn medusa_v5(
     let seed_word = (((high << 11) | (nonce >> 24)) ^ (high >> 5)) ^ high;
     let seed = le32(!seed_word);
 
-    let mut transformed = flags.clone();
+    let mut transformed = flags.to_vec();
     transformed.extend_from_slice(&xmxor(&message, &hash));
     transformed.reverse();
     for (i, v) in transformed.iter_mut().enumerate() {
@@ -490,14 +507,28 @@ pub(crate) fn sign_mobile_v5(
             process_started,
             &mut rng,
         )?;
+        let q_pairs: Vec<(String, String)> = q.iter().map(|p| (p.0.clone(), p.1.clone())).collect();
+        let aid = q
+            .iter()
+            .find(|p| p.0 == "aid")
+            .map(|p| p.1.clone())
+            .unwrap_or_else(|| "1967".to_string());
+        let argus = crate::sign::argus::playback_argus(
+            &encoded,
+            &q_pairs,
+            body,
+            ts,
+            u32rand(&mut rng),
+        )?;
+        let ladon = crate::sign::argus::playback_ladon(ts, &aid, u32rand(&mut rng));
         let headers = vec![
             ("x-khronos".into(), ts.to_string()),
             (
                 "x-gorgon".into(),
                 gorgon_8404(&encoded, body, ts, gorgon_random),
             ),
-            ("x-argus".into(), b64(&le32(ts))),
-            ("x-ladon".into(), b64(&ts.to_be_bytes())),
+            ("x-argus".into(), argus),
+            ("x-ladon".into(), ladon),
             ("x-helios".into(), helios),
             ("x-medusa".into(), med),
             ("x-xs-from-web".into(), "0".into()),

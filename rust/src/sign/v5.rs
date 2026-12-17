@@ -31,7 +31,12 @@ const ANONYMOUS_DPI: &str = "280";
 const ANONYMOUS_ROM_VERSION: &str = "V417IR+release-keys";
 const LICENSE: i64 = 646_637_794;
 const USER_AGENT: &str =
-    "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)";
+    "com.phoenix.read/74332 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)";
+
+/// 绿果 core-v1.4.1：V5 播放族统一清掉设备风险位（flags 全零），
+/// gorgon/medusa 的 SDK 码用 `0x040a0300`。
+const CLEAN_DEVICE_FLAGS: [u8; 8] = [0u8; 8];
+const MEDUSA_V5_SDK_CODE: u32 = 0x040a_0300;
 
 const MAGIC: [u8; 16] = [
     0x2d, 0x4b, 0x4f, 0xca, 0x49, 0x75, 0x0d, 0x43, 0x3f, 0xb5, 0xae, 0x2c, 0x22, 0x6d, 0xcc, 0x56,
@@ -75,6 +80,7 @@ struct ProcessState {
 
 #[derive(Debug, Clone, Copy)]
 struct Entropy {
+    gorgon: u16,
     helios: u32,
     medusa_nonce: u32,
     packed: u32,
@@ -118,6 +124,7 @@ fn process_state(now_ms: i64) -> &'static ProcessState {
 fn entropy() -> Entropy {
     let mut rng = rand::thread_rng();
     Entropy {
+        gorgon: rng.gen(),
         helios: rng.gen(),
         medusa_nonce: rng.gen(),
         packed: rng.gen(),
@@ -541,7 +548,7 @@ impl AesV5 {
 }
 
 fn helios(ts: u32, random: u32) -> String {
-    super::ladon::ladon_encrypt(ts as i64, LICENSE, APP_ID, &le32(random))
+    super::v3::helios_v5(ts, random)
 }
 
 fn medusa(
@@ -555,7 +562,7 @@ fn medusa(
     let app_id = APP_ID.to_string();
     let license = LICENSE.to_string();
     let f13 = hash_f13_v5(query_hash, body_md5, ts);
-    let flags = [0u8; 8];
+    let flags = CLEAN_DEVICE_FLAGS;
 
     let device = proto(&[
         (1, Field::Sint(1)),
@@ -590,7 +597,7 @@ fn medusa(
         string_field(6, &license),
         string_field(7, VERSION_NAME),
         string_field(8, "v04.10.03-ml-android"),
-        (9, Field::Sint(0x040a_0300)),
+        (9, Field::Sint(MEDUSA_V5_SDK_CODE as i64)),
         bytes_field(10, &flags),
         (12, Field::Sint(ts as i64)),
         bytes_field(13, &f13),
@@ -685,7 +692,7 @@ fn anonymous_medusa(
     state: &ProcessState,
     entropy: AnonymousEntropy,
 ) -> Result<String, String> {
-    const FLAGS: [u8; 8] = [0x44, 0x80, 0, 0, 0, 0, 0, 0];
+    const FLAGS: [u8; 8] = CLEAN_DEVICE_FLAGS;
     const ENV_13: i64 = -2;
     const ENV_14: i64 = 200;
     const NESTED: [(i64, i64); 4] = [(1, 305), (2, 4), (3, 694367), (5, 1621072674)];
@@ -766,7 +773,7 @@ fn anonymous_medusa(
         string_field(6, &license),
         string_field(7, VERSION_NAME),
         string_field(8, "v04.10.03-ml-android"),
-        (9, Field::Sint(0x040a_0300)),
+        (9, Field::Sint(MEDUSA_V5_SDK_CODE as i64)),
         bytes_field(10, &FLAGS),
         (12, Field::Sint(ts as i64)),
         bytes_field(13, &f13),
@@ -1057,20 +1064,31 @@ pub(crate) fn sign_anonymous_playback_v5(
         let medusa =
             anonymous_medusa(&query_hash, &body_md5, ts, now_ms, identity, state, entropy)?;
         let url = format!("{base}?{query}");
+        // 绿果 core-v1.4.1：真实 X-Argus / X-Ladon（非占位头），gorgon 用清过的 flags + V5 SDK 码。
+        let values: Vec<(String, String)> = query
+            .split('&')
+            .filter_map(|p| p.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let argus_nonce = tx_rand_u32(ts ^ entropy.message).max(1);
+        let ladon_nonce = tx_rand_u32(ts ^ entropy.medusa_nonce).max(1);
+        let argus = super::argus::playback_argus(&query, &values, Some(compressed_body), ts, argus_nonce)?;
+        let ladon = super::argus::playback_ladon(ts, "8662", ladon_nonce);
         let headers = vec![
             ("x-khronos".to_string(), ts.to_string()),
             (
                 "x-gorgon".to_string(),
-                super::gorgon::generate_v5_gorgon(&query, compressed_body, ts, entropy.gorgon),
+                super::gorgon::generate_v5_gorgon_with_flags(
+                    &query,
+                    compressed_body,
+                    ts,
+                    entropy.gorgon,
+                    [0, 0],
+                    MEDUSA_V5_SDK_CODE,
+                ),
             ),
-            (
-                "x-argus".to_string(),
-                base64::engine::general_purpose::STANDARD.encode(le32(ts)),
-            ),
-            (
-                "x-ladon".to_string(),
-                base64::engine::general_purpose::STANDARD.encode(ts.to_be_bytes()),
-            ),
+            ("x-argus".to_string(), argus),
+            ("x-ladon".to_string(), ladon),
             ("x-helios".to_string(), helios(ts, entropy.helios)),
             ("x-medusa".to_string(), medusa),
             ("x-xs-from-web".to_string(), "0".to_string()),
@@ -1125,13 +1143,9 @@ fn sign_v5_request(
         let entropy = entropy();
         let medusa = medusa(&query_hash, &body_md5, ts, identity, state, entropy)?;
         let url = format!("{base}?{query}");
-        let mut headers = vec![
-            ("x-khronos".to_string(), ts.to_string()),
-            ("x-helios".to_string(), helios(ts, entropy.helios)),
-            ("x-medusa".to_string(), medusa),
-            ("User-Agent".to_string(), USER_AGENT.to_string()),
-            ("Accept".to_string(), "application/json".to_string()),
-        ];
+        // 绿果 core-v1.4.1（sign_playback / sign_mobile_v5）：V5 播放族带全
+        // x-gorgon / x-argus / x-ladon（真实实现）+ x-helios / x-medusa。
+        let mut headers = v5_playback_headers(&query, body, ts, &medusa, &entropy);
         if body.is_some() {
             headers.push((
                 "Content-Type".to_string(),
@@ -1144,6 +1158,59 @@ fn sign_v5_request(
     }
 
     Err("V5 playback signing could not find the branch-12 ticket".to_string())
+}
+
+/// Deterministic non-zero random u32 derived from time + a salt (Argus/Ladon
+/// nonces only need to be unique, unguessable enough, and non-zero).
+fn tx_rand_u32(seed: u32) -> u32 {
+    let mut x = seed.wrapping_mul(0x9e37_79b9) ^ 0x85eb_ca6b;
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    if x == 0 { 1 } else { x }
+}
+
+/// Builds the header set for a POST/GET V5 playback request with real
+/// `X-Argus`, `X-Ladon`, `X-Gorgon` (clean flags, V5 SDK code), `X-Helios`.
+fn v5_playback_headers(
+    encoded_query: &str,
+    body: Option<&[u8]>,
+    ts: u32,
+    medusa: &str,
+    entropy: &Entropy,
+) -> Vec<(String, String)> {
+    let values: Vec<(String, String)> = encoded_query
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let gorgon = super::gorgon::generate_v5_gorgon_with_flags(
+        encoded_query,
+        body.unwrap_or(&[]),
+        ts,
+        entropy.gorgon,
+        [0, 0],
+        MEDUSA_V5_SDK_CODE,
+    );
+    let argus = super::argus::playback_argus(
+        encoded_query,
+        &values,
+        body,
+        ts,
+        tx_rand_u32(ts ^ entropy.message),
+    )
+    .unwrap_or_default();
+    let ladon = super::argus::playback_ladon(ts, "8662", tx_rand_u32(ts ^ entropy.medusa_nonce));
+    vec![
+        ("x-khronos".to_string(), ts.to_string()),
+        ("x-gorgon".to_string(), gorgon),
+        ("x-argus".to_string(), argus),
+        ("x-ladon".to_string(), ladon),
+        ("x-helios".to_string(), helios(ts, entropy.helios)),
+        ("x-medusa".to_string(), medusa.to_string()),
+        ("User-Agent".to_string(), USER_AGENT.to_string()),
+        ("Accept".to_string(), "application/json".to_string()),
+    ]
 }
 
 #[cfg(test)]
@@ -1376,7 +1443,8 @@ mod tests {
         .expect("anonymous medusa");
         assert_eq!(
             hex::encode(Sha256::digest(medusa.as_bytes())),
-            "1dcbde6e6b80b7270d7276a129fc88ff71596f478549e0b5f09893a19c8ae35d"
+            // 2026-12-17：flags 改为绿果 core-v1.4.1 的清风险位全零后重新生成。
+            "5e881c8efff654c895b0748209bf4340fee76615696a0d05a8b33f6f6fa31928"
         );
     }
 }
