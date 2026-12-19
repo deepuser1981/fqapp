@@ -27,6 +27,10 @@ pub mod endpoints;
 pub mod error;
 pub mod filter;
 pub mod json;
+/// 鸿蒙专用：Opus-in-MP4 → WAV 转码（AVPlayer 不支持 Opus）。仅 ohos 目标编译，
+/// 链接 libopus.a 的 -Lnative 路径由构建脚本的 RUSTFLAGS 提供。
+#[cfg(target_env = "ohos")]
+pub mod opus_wav;
 mod network;
 pub mod server;
 pub mod sign;

@@ -212,6 +212,21 @@ pub async fn dispatch(server: &Server, req: &Request) -> Response {
         return Response::json(200, &json!({ "status": "ok", "devices": devices }));
     }
 
+    // 鸿蒙离线（下载库里的）短剧：不复制进缓存目录，按 token 直供密文并按 Range
+    // 现场解密。token → (path, key) 由 `media/local` 的 file:// 分支登记。
+    #[cfg(target_env = "ohos")]
+    if let Some(token) = path.strip_prefix("/offline/") {
+        if let Some(resp) =
+            crate::endpoints::video::serve_offline_file(token.trim_matches('/'), req).await
+        {
+            return resp;
+        }
+        return Response::json(
+            404,
+            &json!({ "success": false, "error": "offline media not registered" }),
+        );
+    }
+
     // static file server for the runtime cache directory (manga images,
     // clear media, and — via the video hook — CENC-encrypted videos whose
     // ranges are decrypted on demand, P1-7)
@@ -335,6 +350,7 @@ pub fn mime_for(path: &Path) -> &'static str {
         "mp4" => "video/mp4",
         "m4s" => "video/iso.segment",
         "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
         _ => "application/octet-stream",
     }
 }

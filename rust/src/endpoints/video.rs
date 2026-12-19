@@ -3239,7 +3239,8 @@ async fn download_and_save(
         if idx > 0 {
             let candidate = video_url[idx..].to_lowercase();
             if candidate.len() <= 5
-                && (candidate == ".mp4" || candidate == ".m4s" || candidate == ".ts")
+                && (candidate == ".mp4" || candidate == ".m4s" || candidate == ".ts"
+                    || candidate == ".m4a" || candidate == ".mp3" || candidate == ".aac")
             {
                 ext = candidate;
             }
@@ -3513,7 +3514,7 @@ fn write_key_sidecar(fp: &Path, content_key: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, &sidecar).map_err(|e| e.to_string())
 }
 
-fn read_key_sidecar(fp: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_key_sidecar(fp: &Path) -> Option<Vec<u8>> {
     let raw = std::fs::read_to_string(key_sidecar_path(fp)).ok()?;
     let key = hex::decode(raw.trim()).ok()?;
     if key.len() == 16 || key.len() == 24 || key.len() == 32 {
@@ -4854,10 +4855,234 @@ fn aes_encrypt_block(key: &[u8], block: &[u8; 16]) -> Result<[u8; 16], String> {
         assert_eq!(hevc_level_idc_for(3840, 2160, 6), 153);
     }
 
+
+// ===========================================================================
+// 鸿蒙（OHOS）专用媒体本地化 —— 从 `fqapp-rust-final` 移植回来。
+//
+// 背景（见 `ohos/PORTING-NOTES.md` 第 10–24 轮）：
+//   * 鸿蒙 AVPlayer 不能带自定义密钥做 CENC 解密，也不支持 Opus；
+//   * Dart 侧在鸿蒙上听书/离线短剧都会先调 `GET /api/v1/media/local`，
+//     让 Rust 核心下载/解密到 `<runtime>/src/`，智能朗读（Opus）再转 WAV；
+//   * 这些是鸿蒙移植独有的补丁，上次同步上游 Rust 时被覆盖丢失过两次
+//     （第 22 轮 404），所以这次全部用 `cfg(target_env = "ohos")` 隔离，
+//     Windows/Android 构建完全不受影响。
+// ===========================================================================
+
+/// 把密文缓存的整份正文解出来写成明文（鸿蒙 AVPlayer 需要）。
+#[cfg(target_env = "ohos")]
+pub(crate) fn materialize_plain_media(cached: &Path, out: &Path) -> Result<(), String> {
+    let mut data = std::fs::read(cached).map_err(|e| e.to_string())?;
+    if let Some(key) = read_key_sidecar(cached) {
+        if let Some(index) = build_cenc_index(&data, 0, data.len() as u64)? {
+            apply_cenc_index(&mut data, 0, &index, &key)?;
+        }
+    }
+    std::fs::write(out, &data).map_err(|e| e.to_string())
+}
+
+/// 离线（下载库）短剧直供：不复制、不落明文，按 Range 现场解密。
+#[cfg(target_env = "ohos")]
+struct OfflineEntry {
+    path: PathBuf,
+    key: Vec<u8>,
+    at: std::time::Instant,
+}
+
+#[cfg(target_env = "ohos")]
+static OFFLINE_TOKENS: OnceLock<std::sync::Mutex<HashMap<String, OfflineEntry>>> = OnceLock::new();
+
+#[cfg(target_env = "ohos")]
+const OFFLINE_TOKEN_LIMIT: usize = 64;
+
+#[cfg(target_env = "ohos")]
+const OFFLINE_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+#[cfg(target_env = "ohos")]
+fn offline_tokens() -> &'static std::sync::Mutex<HashMap<String, OfflineEntry>> {
+    OFFLINE_TOKENS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_env = "ohos")]
+fn register_offline_token(token: &str, path: PathBuf, key: Vec<u8>) {
+    let Ok(mut guard) = offline_tokens().lock() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    guard.retain(|_, entry| now.duration_since(entry.at) < OFFLINE_TOKEN_TTL);
+    if guard.len() >= OFFLINE_TOKEN_LIMIT {
+        if let Some(oldest) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.at)
+            .map(|(token, _)| token.clone())
+        {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(
+        token.to_string(),
+        OfflineEntry {
+            path,
+            key,
+            at: now,
+        },
+    );
+}
+
+/// Serves `/offline/<token>`：与 `/src/*` 同一条 range 解密路径，只是文件在
+/// 下载库里、密钥来自内存注册表。
+#[cfg(target_env = "ohos")]
+pub(crate) async fn serve_offline_file(
+    token: &str,
+    req: &crate::dispatch::Request,
+) -> Option<crate::dispatch::Response> {
+    let entry = {
+        let guard = offline_tokens().lock().ok()?;
+        let found = guard.get(token)?;
+        (found.path.clone(), found.key.clone())
+    };
+    let (path, key) = entry;
+    if path.extension().and_then(|e| e.to_str()) != Some("mp4") {
+        return None;
+    }
+    serve_encrypted_path(path, key, req)
+}
+
+/// Serves one Range request of an encrypted MP4 whose content key is already known.
+#[cfg(target_env = "ohos")]
+fn serve_encrypted_path(
+    path: PathBuf,
+    key: Vec<u8>,
+    req: &crate::dispatch::Request,
+) -> Option<crate::dispatch::Response> {
+    use crate::dispatch::{Response, ResponseBody};
+    let index = match cenc_index_for_file(&path) {
+        Ok(Some(index)) => index,
+        Ok(None) => return None,
+        Err(err) => {
+            return Some(Response::json(
+                500,
+                &serde_json::json!({ "success": false, "error": err }),
+            ));
+        }
+    };
+    let meta = std::fs::metadata(&path).ok()?;
+    let total = meta.len();
+    let content_type = crate::dispatch::mime_for(&path).to_string();
+    let range = crate::static_files::parse_range(req.header("range"), total);
+    let is_head = req.method.eq_ignore_ascii_case("HEAD");
+    let (status, offset, length, extra) = match range {
+        crate::static_files::ByteRange::Full => (200u16, 0u64, total, Vec::new()),
+        crate::static_files::ByteRange::Partial { start, end } => (
+            206u16,
+            start,
+            end - start + 1,
+            vec![(
+                "content-range".to_string(),
+                format!("bytes {start}-{end}/{total}"),
+            )],
+        ),
+        crate::static_files::ByteRange::Unsatisfiable => {
+            return Some(Response {
+                status: 416,
+                content_type,
+                headers: vec![
+                    ("accept-ranges".to_string(), "bytes".to_string()),
+                    ("content-range".to_string(), format!("bytes */{total}")),
+                    ("content-length".to_string(), "0".to_string()),
+                ],
+                body: ResponseBody::Bytes(Vec::new()),
+            });
+        }
+    };
+    let mut headers = vec![
+        ("accept-ranges".to_string(), "bytes".to_string()),
+        ("content-length".to_string(), length.to_string()),
+    ];
+    headers.extend(extra);
+    let body = if is_head {
+        ResponseBody::Bytes(Vec::new())
+    } else {
+        ResponseBody::FileDecrypted {
+            path,
+            offset,
+            length,
+            total,
+            index,
+            key,
+        }
+    };
+    Some(Response {
+        status,
+        content_type,
+        headers,
+        body,
+    })
+}
+
+/// 通用「下载/解密 + 可选转 WAV」端点（鸿蒙侧音频用）：参数 url / key_hex / id / format=wav
+#[cfg(target_env = "ohos")]
+fn handle_media_local<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move {
+        let url = params.get_str("url");
+        if url.is_empty() {
+            return Err(ApiError::BadRequest("缺少url参数".to_string()));
+        }
+        let mut id = params.get_str("id");
+        if id.is_empty() {
+            id = "media".to_string();
+        }
+        let key_hex = params.get_str("key_hex");
+        let key = if key_hex.is_empty() {
+            Vec::new()
+        } else {
+            hex::decode(key_hex.trim()).map_err(|e| ApiError::BadRequest(format!("key_hex: {e}")))?
+        };
+        let src_dir = if ctx.src_dir.is_empty() { "src".to_string() } else { ctx.src_dir.clone() };
+        // HarmonyOS 离线缓存：Dart 传 `file://<绝对路径>` + Hive 里存的 keyHex。
+        // 直接把这个密文文件登记成 `/offline/<id>`：不复制、不落明文，由
+        // `serve_offline_file` 按 Range 现场解密（和 `/src/*` 同一条解密路径）。
+        if url.starts_with("file://") || url.starts_with('/') {
+            let local_path = url.strip_prefix("file://").unwrap_or(url.as_str());
+            let cached = Path::new(local_path).to_path_buf();
+            if !cached.exists() {
+                return Err(ApiError::Internal(format!("缓存文件不存在: {local_path}")));
+            }
+            register_offline_token(&id, cached, key);
+            return Ok(json!({ "url": format!("/offline/{id}"), "id": id }));
+        }
+        let path = download_and_save(ctx, &id, &url, &key)
+            .await
+            .map_err(ApiError::Internal)?;
+        let file_name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let cached = Path::new(&src_dir).join(&file_name);
+        if params.get_str("format") != "wav" {
+            // 音频（真人讲书 AAC 等）：AVPlayer 对「流式解密的 Range 响应」在
+            // 尾部会卡住（播到一定位置 timeUpdate 就不再推进，也不发 completed），
+            // 所以这里直接落一份完整明文，由静态文件服务提供，Range 行为可预期。
+            let plain_name = format!("{id}.play.mp4");
+            let plain = Path::new(&src_dir).join(&plain_name);
+            if !plain.exists() || std::fs::metadata(&plain).map(|m| m.len()).unwrap_or(0) == 0 {
+                materialize_plain_media(&cached, &plain).map_err(ApiError::Internal)?;
+            }
+            return Ok(json!({ "url": format!("/src/{plain_name}"), "id": id }));
+        }
+        let plain = Path::new(&src_dir).join(format!("{id}.plain.mp4"));
+        materialize_plain_media(&cached, &plain).map_err(ApiError::Internal)?;
+        let wav_name = format!("{id}.wav");
+        let output = Path::new(&src_dir).join(&wav_name);
+        let result = crate::opus_wav::transcode_opus_mp4_to_wav(&plain, &output);
+        // 无论成功失败都不留明文中间文件。
+        let _ = std::fs::remove_file(&plain);
+        result.map_err(ApiError::Internal)?;
+        Ok(json!({ "url": format!("/src/{wav_name}"), "id": id }))
+    })
+}
 pub fn register(s: &mut Server) {
     s.add_route("video", handle_video);
     s.add_route("video_detail", handle_video_detail);
     s.add_route("pseries", handle_pseries);
+    #[cfg(target_env = "ohos")]
+    s.add_route("media_local", handle_media_local);
 }
 
 #[cfg(test)]

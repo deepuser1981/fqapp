@@ -40,6 +40,18 @@ pub fn match_rest_path(path: &str, query: &Params) -> Option<RouteMatch> {
         }),
         "audio" => match_audio(tail, query),
         "authors" => match_authors(tail, query),
+        #[cfg(target_env = "ohos")]
+        "media" => {
+            // 鸿蒙专用：`/api/v1/media/local` 让核心下载+解密（+可选 Opus→WAV）
+            if !tail.is_empty() && tail[0] == "local" {
+                Some(RouteMatch {
+                    api: "media_local",
+                    params: query.clone(),
+                })
+            } else {
+                None
+            }
+        }
         "manga" => match_manga(tail, query),
         "videos" => match_videos(tail, query),
         "series" => match_series(tail, query),
